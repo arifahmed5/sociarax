@@ -96,7 +96,7 @@ export const AdminBannerManager: React.FC = () => {
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [activeBanner?.id, activeBanner?.secondsRemaining]);
+  }, [activeBanner?.id]);
 
   // Format remaining seconds into Human Readable String
   const formatTimeRemaining = (seconds: number) => {

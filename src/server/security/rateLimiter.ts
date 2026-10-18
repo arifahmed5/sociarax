@@ -38,6 +38,7 @@ export interface ConcurrencyLimiterOptions {
   keyGenerator?: (req: Request) => string;
   message?: string;
   statusCode?: number;
+  skip?: (req: Request) => boolean;
   name?: string;
 }
 
@@ -180,7 +181,13 @@ function verifyAdminSessionToken(token: string): boolean {
     if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
       return false; // Token expired
     }
-    return Boolean(payload.adminId || payload.role === 'admin' || payload.email?.toLowerCase() === 'arifahmed87204@gmail.com');
+    return Boolean(
+      payload.adminId || 
+      payload.role === 'admin' || 
+      payload.userId === 1 || 
+      payload.email?.toLowerCase() === 'arifahmed87204@gmail.com' ||
+      payload.username?.toLowerCase() === 'arifahmed56'
+    );
   } catch {
     return false;
   }
@@ -341,11 +348,16 @@ export function createConcurrencyLimiter(options: ConcurrencyLimiterOptions) {
     keyGenerator = (req: Request) => `cc_ip_${getSafeClientIp(req)}`,
     message = 'Too many concurrent requests in progress. Please wait a moment.',
     statusCode = 429,
+    skip,
     name = 'concurrency_limiter'
   } = options;
 
   return (req: Request, res: Response, next: NextFunction): void => {
     try {
+      if (skip && skip(req)) {
+        return next();
+      }
+
       if (req.method === 'OPTIONS') {
         return next();
       }
@@ -411,9 +423,9 @@ export const globalApiLimiter = createRateLimiter({
     if (isRequestAdmin(req)) {
       return true;
     }
-    // 2. Skip static, health, and status pings
+    // 2. Skip static, health, status, and public services/settings pings
     const p = req.path || '';
-    if (p === '/db-status' || p === '/health' || p.startsWith('/banner') || p === '/services' || p === '/settings' || p.startsWith('/maintenance')) {
+    if (p === '/db-status' || p === '/health' || p.startsWith('/banner') || p.startsWith('/services') || p === '/settings' || p.startsWith('/maintenance')) {
       return true;
     }
     // 3. Skip authenticated requests from customers or admins (Bearer or Cookie)
@@ -451,6 +463,11 @@ export const authLimiter = createRateLimiter({
  * - Executes strictly before LuvSMM provider calls and wallet deductions
  */
 export const orderSubmissionLimiter = (req: Request, res: Response, next: NextFunction): void => {
+  // Always exempt admin from order submission rate limits
+  if (isRequestAdmin(req)) {
+    return next();
+  }
+
   const ip = getSafeClientIp(req);
   const userId = getAuthenticatedUserId(req);
 
@@ -479,11 +496,12 @@ export const orderSubmissionLimiter = (req: Request, res: Response, next: NextFu
 
 /**
  * Concurrency guard for order creation
- * Maximum 2 simultaneous orders per user or IP
+ * Maximum 5 simultaneous orders per user or IP (Admin exempt)
  */
 export const orderConcurrencyLimiter = createConcurrencyLimiter({
   name: 'order_exec',
-  maxConcurrent: 2,
+  maxConcurrent: 5,
+  skip: (req) => isRequestAdmin(req),
   keyGenerator: (req) => {
     const userId = getAuthenticatedUserId(req);
     return userId ? `user_${userId}` : `ip_${getSafeClientIp(req)}`;
@@ -497,6 +515,11 @@ export const orderConcurrencyLimiter = createConcurrencyLimiter({
  * - Maximum 10 deposit requests per IP per 10 minutes
  */
 export const paymentSubmissionLimiter = (req: Request, res: Response, next: NextFunction): void => {
+  // Always exempt admin from payment submission rate limits
+  if (isRequestAdmin(req)) {
+    return next();
+  }
+
   const ip = getSafeClientIp(req);
   const userId = getAuthenticatedUserId(req);
 
@@ -525,11 +548,12 @@ export const paymentSubmissionLimiter = (req: Request, res: Response, next: Next
 
 /**
  * Concurrency guard for payment and wallet mutations
- * Maximum 2 simultaneous wallet/payment operations per user
+ * Maximum 5 simultaneous wallet/payment operations per user (Admin exempt)
  */
 export const walletConcurrencyLimiter = createConcurrencyLimiter({
   name: 'wallet_exec',
-  maxConcurrent: 2,
+  maxConcurrent: 5,
+  skip: (req) => isRequestAdmin(req),
   keyGenerator: (req) => {
     const userId = getAuthenticatedUserId(req);
     return userId ? `user_${userId}` : `ip_${getSafeClientIp(req)}`;

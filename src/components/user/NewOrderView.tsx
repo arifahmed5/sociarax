@@ -122,13 +122,16 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
       }
     }
     if (availableServices.length > 0) {
-      if (!selectedServiceId || !availableServices.some(s => s.id === selectedServiceId)) {
-        setSelectedServiceId(availableServices[0].id);
-      }
+      setSelectedServiceId(prev => {
+        if (!prev || !availableServices.some(s => s.id === prev)) {
+          return availableServices[0].id;
+        }
+        return prev;
+      });
     } else {
       setSelectedServiceId('');
     }
-  }, [reorderData, preselectedServiceId, availableServices, selectedServiceId, services]);
+  }, [reorderData, preselectedServiceId, availableServices, services]);
 
   // Selected Service Object
   const selectedService = useMemo(() => {

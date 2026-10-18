@@ -593,8 +593,9 @@ serviceRouter.post(['/admin/sync', '/sync'], requireAdminAuth, async (req: Reque
         else if (lowerName.includes('traffic') || lowerName.includes('website visitor')) platform = 'traffic';
         else if (lowerName.includes('google') || lowerName.includes('review') || lowerName.includes('play store')) platform = 'google';
 
-        const existing = store.services.find(s => s.provider_id === providerInfo.id && String(s.provider_service_id) === provServiceId);
+        const existing = store.services.find(s => (s.provider_id == providerInfo.id || !s.provider_id) && String(s.provider_service_id).trim() === provServiceId);
         if (existing) {
+          existing.provider_id = providerInfo.id;
           existing.name = item.name || existing.name;
           existing.category_name = categoryName;
           existing.platform = platform;
@@ -662,7 +663,8 @@ serviceRouter.post(['/admin/sync', '/sync'], requireAdminAuth, async (req: Reque
       let deactivatedCount = 0;
       let activeCount = 0;
       for (const s of store.services) {
-        if (s.provider_id === providerInfo.id && s.provider_service_id) {
+        if ((s.provider_id == providerInfo.id || !s.provider_id) && s.provider_service_id) {
+          s.provider_id = providerInfo.id;
           const sId = String(s.provider_service_id).trim();
           if (!activeUpstreamIds.has(sId)) {
             if (s.status !== 'inactive') {

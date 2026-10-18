@@ -76,7 +76,7 @@ export const UserAnnouncementBanner: React.FC = () => {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [banner?.id, banner?.secondsRemaining]);
+  }, [banner?.id]);
 
   const handleDismiss = (e: React.MouseEvent) => {
     e.preventDefault();

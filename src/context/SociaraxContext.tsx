@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { 
   SociaraxService, 
   AdminService, 
@@ -133,18 +133,20 @@ const SociaraxContext = createContext<SociaraxContextType | undefined>(undefined
 
 export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { userToken, adminToken, user, admin, updateLocalWalletBalance } = useAuth();
+  const userRole = user?.role;
+  const userId = user?.id;
 
   // Helper to reliably get a valid admin authorization token
   const getEffectiveAdminToken = useCallback((): string | null => {
     return (
       adminToken ||
       (typeof window !== 'undefined' ? localStorage.getItem('sociarax_admin_token') : null) ||
-      (user?.role === 'admin' ? userToken : null) ||
-      (user?.role === 'admin' && typeof window !== 'undefined' ? localStorage.getItem('sociarax_user_token') : null) ||
+      (userRole === 'admin' ? userToken : null) ||
+      (userRole === 'admin' && typeof window !== 'undefined' ? localStorage.getItem('sociarax_user_token') : null) ||
       userToken ||
       (typeof window !== 'undefined' ? localStorage.getItem('sociarax_user_token') : null)
     );
-  }, [adminToken, userToken, user]);
+  }, [adminToken, userToken, userRole, userId]);
 
   // State
   const [services, setServices] = useState<SociaraxService[]>([]);
@@ -233,9 +235,19 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
+  const inFlightServicesRef = useRef(false);
+  const inFlightAdminServicesRef = useRef(false);
+
   // 1. Customer Services
   const loadServices = useCallback(async (platform?: string, category?: string, search?: string) => {
-    setIsServicesLoading(true);
+    if (inFlightServicesRef.current) return;
+    inFlightServicesRef.current = true;
+
+    setServices(prev => {
+      if (prev.length === 0) setIsServicesLoading(true);
+      return prev;
+    });
+
     try {
       const params = new URLSearchParams();
       if (platform && platform !== 'all') params.append('platform', platform);
@@ -258,6 +270,7 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch (err) {
       console.error('[LOAD SERVICES ERROR]:', err);
     } finally {
+      inFlightServicesRef.current = false;
       setIsServicesLoading(false);
     }
   }, []);
@@ -269,7 +282,14 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setIsServicesLoading(false);
       return;
     }
-    setIsServicesLoading(true);
+    if (inFlightAdminServicesRef.current) return;
+    inFlightAdminServicesRef.current = true;
+
+    setAdminServices(prev => {
+      if (prev.length === 0) setIsServicesLoading(true);
+      return prev;
+    });
+
     try {
       const data = await safeFetchJson('/api/services/admin', {
         headers: { 'Authorization': `Bearer ${token}` }
@@ -287,6 +307,7 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch (err) {
       console.error('[LOAD ADMIN SERVICES ERROR]:', err);
     } finally {
+      inFlightAdminServicesRef.current = false;
       setIsServicesLoading(false);
     }
   }, [getEffectiveAdminToken]);
@@ -1040,35 +1061,36 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
-  // Initialize data on mount
+  // Initialize data on mount (strictly run once on app bootstrap)
   useEffect(() => {
     refreshMaintenanceConfig();
     loadSettings();
     loadServices();
-  }, [refreshMaintenanceConfig, loadSettings, loadServices]);
+  }, []);
 
+  // Real-time Order & Wallet Sync Polling for authenticated users
   useEffect(() => {
     const effectiveToken = userToken || (typeof window !== 'undefined' ? localStorage.getItem('sociarax_user_token') : null) || (user ? getEffectiveAdminToken() : null);
     if (effectiveToken || user) {
       loadUserOrders();
       loadUserTransactions();
 
-      // Real-time Order & Wallet Sync Polling:
-      // Polls every 10s when active in browser so dashboard metrics and orders stay live without flooding the API
       const pollTimer = setInterval(() => {
         if (typeof document === 'undefined' || document.visibilityState === 'visible') {
           loadUserOrders();
           loadUserTransactions();
         }
-      }, 10000);
+      }, 15000);
 
       return () => clearInterval(pollTimer);
     }
-  }, [userToken, user, loadUserOrders, loadUserTransactions, getEffectiveAdminToken]);
+  }, [userToken, user?.id]);
 
+  // Real-time Admin Data initialization & Support ticket polling
   useEffect(() => {
     const effectiveToken = getEffectiveAdminToken();
-    if (effectiveToken && (admin || user?.role === 'admin')) {
+    const isAdmin = Boolean(admin || userRole === 'admin' || (typeof window !== 'undefined' && localStorage.getItem('sociarax_admin_token')));
+    if (effectiveToken && isAdmin) {
       loadAdminServices();
       loadAdminOrders();
       loadAdminPendingPayments();
@@ -1078,13 +1100,13 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loadAdminReports();
       loadAdminTickets();
 
-      // Poll support tickets every 30s so admin instantly sees new user messages
+      // Poll support tickets every 30s so admin sees new user messages
       const ticketInterval = setInterval(() => {
         loadAdminTickets();
       }, 30000);
       return () => clearInterval(ticketInterval);
     }
-  }, [admin, user, getEffectiveAdminToken, loadAdminServices, loadAdminOrders, loadAdminPendingPayments, loadAdminPaymentHistory, loadAdminProviders, loadAdminUsers, loadAdminReports, loadAdminTickets]);
+  }, [admin?.id, userId, userRole, adminToken]);
 
   return (
     <SociaraxContext.Provider

@@ -98,10 +98,12 @@ export const AdminServicesView: React.FC = () => {
   const [deletingService, setDeletingService] = useState<AdminService | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  // Always load admin services on mount
+  // Load admin services on mount only if catalog is empty
   useEffect(() => {
-    loadAdminServices();
-  }, [loadAdminServices]);
+    if (adminServices.length === 0) {
+      loadAdminServices();
+    }
+  }, []);
 
   // Extract distinct platforms and categories
   const availablePlatforms = useMemo(() => {
@@ -461,7 +463,7 @@ export const AdminServicesView: React.FC = () => {
 
       {/* Services Table */}
       <div className="bg-slate-900 border border-slate-800 rounded-3xl overflow-hidden shadow-2xl">
-        {isServicesLoading ? (
+        {isServicesLoading && adminServices.length === 0 ? (
           <div className="p-12 text-center text-slate-400">
             <div className="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
             <p className="text-sm font-medium">Loading catalog...</p>

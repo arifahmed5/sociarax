@@ -149,7 +149,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({ onSelectServiceForOr
 
       {/* Services Table Card */}
       <div className="bg-slate-900 border border-slate-800 rounded-3xl overflow-hidden shadow-2xl">
-        {isServicesLoading ? (
+        {isServicesLoading && services.length === 0 ? (
           <div className="p-12 text-center text-slate-400">
             <div className="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
             <p className="text-sm font-medium">Loading SociaraX service database...</p>
