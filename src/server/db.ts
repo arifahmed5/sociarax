@@ -58,6 +58,17 @@ export function isNeonDeleted(): boolean {
   return neonDeleted;
 }
 
+function getSecureDbSsl(connectionUrl: string) {
+  if (connectionUrl.includes('sslmode=disable')) {
+    return false;
+  }
+  if (connectionUrl.includes('localhost') || connectionUrl.includes('127.0.0.1')) {
+    return undefined;
+  }
+  // Enforce certificate validation for remote PostgreSQL / Neon connections
+  return { rejectUnauthorized: true };
+}
+
 export async function testDatabaseConnection(connectionString: string): Promise<{ success: boolean; latencyMs?: number; host?: string; database?: string; error?: string }> {
   try {
     const cleanUrl = connectionString.trim();
@@ -68,7 +79,7 @@ export async function testDatabaseConnection(connectionString: string): Promise<
     const { Pool: PgPool } = pg;
     const testPool = new PgPool({
       connectionString: cleanUrl,
-      ssl: { rejectUnauthorized: false },
+      ssl: getSecureDbSsl(cleanUrl),
       connectionTimeoutMillis: 8000,
       max: 1
     });
@@ -128,7 +139,7 @@ export async function connectNewDatabase(connectionString: string, label: string
     const { Pool: PgPool } = pg;
     pool = new PgPool({
       connectionString: cleanUrl,
-      ssl: { rejectUnauthorized: false },
+      ssl: getSecureDbSsl(cleanUrl),
       max: 15,
       idleTimeoutMillis: 180000,
       connectionTimeoutMillis: 10000,
@@ -1929,24 +1940,67 @@ function executeFallbackQuery(text: string, params: any[] = []): { rows: any[]; 
   }
 
   if (lowerSql.includes('update api_providers')) {
-    const id = params[params.length - 1];
-    const match = fallbackStore.api_providers.find(p => p.id === parseInt(id, 10));
+    let id = NaN;
+    const whereMatch = lowerSql.match(/where\s+(?:api_providers\.)?id\s*=\s*\$(\d+)/i);
+    if (whereMatch) {
+      const idx = parseInt(whereMatch[1], 10) - 1;
+      if (idx >= 0 && idx < params.length) id = parseInt(String(params[idx]), 10);
+    }
+    if (isNaN(id)) {
+      const first = parseInt(String(params[0]), 10);
+      if (!isNaN(first) && fallbackStore.api_providers.some(p => p.id === first)) id = first;
+    }
+    if (isNaN(id)) {
+      const last = parseInt(String(params[params.length - 1]), 10);
+      if (!isNaN(last) && fallbackStore.api_providers.some(p => p.id === last)) id = last;
+    }
+    if (isNaN(id) && fallbackStore.api_providers.length > 0) {
+      id = fallbackStore.api_providers[0].id;
+    }
+
+    const match = fallbackStore.api_providers.find(p => p.id === id);
     if (match) {
-      if (lowerSql.includes('last_checked_at = current_timestamp')) {
+      if (lowerSql.includes('last_checked_at = current_timestamp') || lowerSql.includes('last_checked_at = now()')) {
         match.last_checked_at = new Date().toISOString();
-        if (params[0] !== undefined && typeof params[0] === 'number') {
+        if (params[0] !== undefined && (typeof params[0] === 'number' || !isNaN(parseFloat(String(params[0]))))) {
           match.balance = String(params[0]);
         }
-      }
-      if (lowerSql.includes('name = coalesce($1, name)')) {
-        if (params[0]) match.name = params[0];
-        if (params[1]) match.api_url = params[1];
-        if (params[2]) {
-          match.api_key_encrypted = params[2];
-          match.masked_key = params[3] || '••••••••••••';
+        if (params[1] && typeof params[1] === 'string' && params[1].length <= 5) {
+          match.currency = params[1].toUpperCase();
         }
-        if (params[4]) match.status = params[4];
       }
+      
+      const encKeyMatch = lowerSql.match(/\bapi_key_encrypted\s*=\s*\$(\d+)/i);
+      if (encKeyMatch) {
+        const v = params[parseInt(encKeyMatch[1], 10) - 1];
+        if (v) match.api_key_encrypted = String(v);
+      }
+      const maskedMatch = lowerSql.match(/\bmasked_key\s*=\s*\$(\d+)/i);
+      if (maskedMatch) {
+        const v = params[parseInt(maskedMatch[1], 10) - 1];
+        if (v) match.masked_key = String(v);
+      }
+      const nameMatch = lowerSql.match(/\bname\s*=\s*\$(\d+)/i);
+      if (nameMatch) {
+        const v = params[parseInt(nameMatch[1], 10) - 1];
+        if (v) match.name = String(v);
+      }
+      const urlMatch = lowerSql.match(/\bapi_url\s*=\s*\$(\d+)/i);
+      if (urlMatch) {
+        const v = params[parseInt(urlMatch[1], 10) - 1];
+        if (v) match.api_url = String(v);
+      }
+      const statusMatch = lowerSql.match(/\bstatus\s*=\s*\$(\d+)/i);
+      if (statusMatch) {
+        const v = params[parseInt(statusMatch[1], 10) - 1];
+        if (v) match.status = String(v);
+      }
+      const curMatch = lowerSql.match(/\bcurrency\s*=\s*\$(\d+)/i);
+      if (curMatch) {
+        const v = params[parseInt(curMatch[1], 10) - 1];
+        if (v) match.currency = String(v).toUpperCase();
+      }
+
       match.updated_at = new Date().toISOString();
       return { rows: [match], rowCount: 1 };
     }
@@ -2199,9 +2253,7 @@ export async function reconnectDatabasePool(): Promise<boolean> {
     }
     pool = new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: {
-        rejectUnauthorized: false
-      },
+      ssl: getSecureDbSsl(process.env.DATABASE_URL),
       max: 15,
       idleTimeoutMillis: 180000,
       connectionTimeoutMillis: 10000,
@@ -2232,9 +2284,7 @@ export function getPostgresPool(): { query: (text: string, params?: any[]) => Pr
     try {
       pool = new Pool({
         connectionString: process.env.DATABASE_URL,
-        ssl: {
-          rejectUnauthorized: false
-        },
+        ssl: getSecureDbSsl(process.env.DATABASE_URL),
         max: 15,
         idleTimeoutMillis: 180000,
         connectionTimeoutMillis: 10000,

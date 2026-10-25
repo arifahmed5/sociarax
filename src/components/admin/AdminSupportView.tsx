@@ -402,10 +402,12 @@ export const AdminSupportView: React.FC = () => {
                       <td className="px-4 py-3.5">
                         <div className="flex items-center gap-2">
                           <div className="w-7 h-7 rounded-lg bg-indigo-950 border border-indigo-500/30 flex items-center justify-center text-indigo-400 text-xs font-bold">
-                            {(ticket.username || 'U').charAt(0).toUpperCase()}
+                            {(ticket.username || (ticket as any).userName || 'U').charAt(0).toUpperCase()}
                           </div>
                           <div>
-                            <div className="font-semibold text-slate-200">{ticket.username || 'User'}</div>
+                            <div className="font-semibold text-slate-200">
+                              {ticket.username ? `@${ticket.username}` : ((ticket as any).userName || 'Customer')}
+                            </div>
                             {ticket.email && (
                               <div className="text-[10px] text-slate-400 truncate max-w-[140px]">{ticket.email}</div>
                             )}
@@ -535,9 +537,12 @@ export const AdminSupportView: React.FC = () => {
 
                 <h2 className="text-base sm:text-lg font-bold text-white">{selectedTicket.subject}</h2>
                 <div className="text-xs text-slate-400 flex items-center gap-3">
-                  <span>Customer: <strong className="text-slate-200">{selectedTicket.username || 'Client'}</strong></span>
+                  <span>Customer: <strong className="text-indigo-400 font-bold">{selectedTicket.username ? `@${selectedTicket.username}` : ((selectedTicket as any).userName || 'Customer')}</strong></span>
                   {selectedTicket.email && (
                     <span>Email: <strong className="text-slate-300">{selectedTicket.email}</strong></span>
+                  )}
+                  {selectedTicket.userId && (
+                    <span className="text-[10px] text-slate-500 font-mono">UID: #{selectedTicket.userId}</span>
                   )}
                 </div>
               </div>
@@ -595,8 +600,8 @@ export const AdminSupportView: React.FC = () => {
                         ) : (
                           <>
                             <User className="w-3.5 h-3.5 text-slate-400" />
-                            <span className="text-[11px] font-semibold text-slate-300">
-                              {selectedTicket.username || 'Client'}
+                            <span className="text-[11px] font-semibold text-indigo-300">
+                              {(msg as any).senderName || (selectedTicket.username ? `@${selectedTicket.username}` : ((selectedTicket as any).userName || 'Customer'))}
                             </span>
                           </>
                         )}

@@ -177,8 +177,8 @@ ticketRouter.post('/', requireUserAuth, ticketCreateLimiter, async (req: Request
 
     await client.query(`
       INSERT INTO ticket_messages (ticket_id, sender_role, sender_id, message)
-      VALUES ($1, 'user', $2, $3)
-    `, [newTicket.id, user.id, String(message).trim()]);
+      VALUES ($1, $2, $3, $4)
+    `, [newTicket.id, 'user', user.id, String(message).trim()]);
 
     await client.query('COMMIT');
 
@@ -188,6 +188,7 @@ ticketRouter.post('/', requireUserAuth, ticketCreateLimiter, async (req: Request
         id: newTicket.id,
         userId: user.id,
         username: user.username,
+        userName: user.username,
         email: user.email,
         subject: newTicket.subject,
         category: String(category).trim(),
@@ -266,6 +267,18 @@ ticketRouter.get('/:id', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    let ticketUsername = t.username;
+    let ticketEmail = t.email;
+    if (!ticketUsername && t.user_id) {
+      try {
+        const uRes = await db.query('SELECT username, email FROM users WHERE id = $1', [t.user_id]);
+        if (uRes.rowCount && uRes.rowCount > 0) {
+          ticketUsername = uRes.rows[0].username;
+          ticketEmail = uRes.rows[0].email;
+        }
+      } catch (_) {}
+    }
+
     const messagesRes = await db.query(`
       SELECT * FROM ticket_messages WHERE ticket_id = $1 ORDER BY created_at ASC
     `, [ticketId]);
@@ -275,8 +288,9 @@ ticketRouter.get('/:id', async (req: Request, res: Response): Promise<void> => {
       ticket: {
         id: t.id,
         userId: t.user_id,
-        username: t.username,
-        email: t.email,
+        username: ticketUsername || 'Customer',
+        userName: ticketUsername || 'Customer',
+        email: ticketEmail || '',
         subject: t.subject,
         category: t.category,
         orderId: t.order_id,
@@ -286,14 +300,19 @@ ticketRouter.get('/:id', async (req: Request, res: Response): Promise<void> => {
         createdAt: t.created_at,
         updatedAt: t.updated_at
       },
-      messages: messagesRes.rows.map(m => ({
-        id: m.id,
-        ticketId: m.ticket_id || m.ticketId,
-        senderRole: m.sender_role || m.senderRole,
-        senderId: m.sender_id || m.senderId,
-        message: m.message,
-        createdAt: m.created_at || m.createdAt
-      }))
+      messages: messagesRes.rows.map(m => {
+        const role = m.sender_role || m.senderRole || (m.sender_type === 'admin' ? 'admin' : 'user');
+        const isMsgAdmin = role === 'admin';
+        return {
+          id: m.id,
+          ticketId: m.ticket_id || m.ticketId,
+          senderRole: role,
+          senderId: m.sender_id || m.senderId,
+          senderName: isMsgAdmin ? 'SociaraX Support (Admin)' : (ticketUsername ? `@${ticketUsername}` : 'Customer'),
+          message: m.message || (typeof m.sender_type === 'string' && m.sender_type !== 'user' && m.sender_type !== 'admin' ? m.sender_type : ''),
+          createdAt: m.created_at || m.createdAt
+        };
+      })
     });
   } catch (err: any) {
     console.error('[TICKET DETAIL ERROR]:', err);

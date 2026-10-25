@@ -40,7 +40,7 @@ providerRouter.get('/live-balance', requireAdminAuth, async (req: Request, res: 
     for (const prov of provRes.rows) {
       try {
         let apiKey = decryptSecret(prov.api_key_encrypted);
-        if (!apiKey && prov.adapter_type === 'luvsmm' && process.env.LUVSMM_API_KEY) {
+        if ((!apiKey || apiKey === 'demo_encrypted_key' || apiKey.includes('demo_')) && process.env.LUVSMM_API_KEY) {
           apiKey = process.env.LUVSMM_API_KEY.trim();
         }
 
@@ -451,8 +451,9 @@ providerRouter.post('/:id/test', requireAdminAuth, async (req: Request, res: Res
     }
 
     const prov = provRes.rows[0];
-    let apiKey = decryptSecret(prov.api_key_encrypted);
-    if (!apiKey && prov.adapter_type === 'luvsmm' && process.env.LUVSMM_API_KEY) {
+    const targetUrl = req.body?.apiUrl ? String(req.body.apiUrl).trim() : prov.api_url;
+    let apiKey = req.body?.apiKey ? String(req.body.apiKey).replace(/[\r\n\t"']/g, '').trim() : decryptSecret(prov.api_key_encrypted);
+    if ((!apiKey || apiKey === 'demo_encrypted_key' || apiKey.includes('demo_')) && process.env.LUVSMM_API_KEY) {
       apiKey = process.env.LUVSMM_API_KEY.trim();
     }
     if (!apiKey) {
@@ -462,9 +463,9 @@ providerRouter.post('/:id/test', requireAdminAuth, async (req: Request, res: Res
       });
       return;
     }
-    const adapter = providerRegistry.getAdapter(prov.adapter_type);
+    const adapter = providerRegistry.getAdapter(req.body?.adapterType || prov.adapter_type);
 
-    const testResult = await adapter.testConnection(prov.api_url, apiKey);
+    const testResult = await adapter.testConnection(targetUrl, apiKey);
 
     if (testResult.success && testResult.balance !== undefined && Number.isFinite(testResult.balance)) {
       const balToStore = testResult.rawBalanceString || String(testResult.balance);
@@ -545,7 +546,7 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
 
     const prov = provRes.rows[0];
     let apiKey = decryptSecret(prov.api_key_encrypted);
-    if (!apiKey && prov.adapter_type === 'luvsmm' && process.env.LUVSMM_API_KEY) {
+    if ((!apiKey || apiKey === 'demo_encrypted_key' || apiKey.includes('demo_')) && process.env.LUVSMM_API_KEY) {
       apiKey = process.env.LUVSMM_API_KEY.trim();
     }
 

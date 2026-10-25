@@ -252,6 +252,7 @@ export interface SupportTicket {
   id: number;
   userId: number;
   username?: string;
+  userName?: string;
   email?: string;
   subject: string;
   category: string;
@@ -268,6 +269,7 @@ export interface TicketMessage {
   ticketId: number;
   senderRole: 'user' | 'admin';
   senderId: number;
+  senderName?: string;
   message: string;
   createdAt: string;
 }

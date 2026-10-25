@@ -12,9 +12,16 @@ export class LuvsmmAdapter implements ProviderAdapter {
   readonly type = 'luvsmm';
 
   private async makeRequest(apiUrl: string, apiKey: string, bodyParams: Record<string, any>, timeoutMs: number = 15000): Promise<any> {
-    const cleanUrl = apiUrl.trim();
+    let cleanUrl = apiUrl.trim().replace(/\/+$/, '');
+    if (!cleanUrl.toLowerCase().endsWith('/api/v2') && !cleanUrl.toLowerCase().endsWith('/api')) {
+      cleanUrl = `${cleanUrl}/api/v2`;
+    }
+
+    let cleanKey = String(apiKey || '').replace(/[\r\n\t"']/g, '').replace(/^Bearer\s+/i, '').trim();
+    cleanKey = cleanKey.replace(/^(?:api[-_]?key|key)\s*[:=]\s*/i, '');
     const formData = new URLSearchParams();
-    formData.append('key', apiKey.trim());
+    formData.append('key', cleanKey);
+    formData.append('api_key', cleanKey);
     for (const [key, value] of Object.entries(bodyParams)) {
       if (value !== undefined && value !== null) {
         formData.append(key, String(value));
@@ -43,8 +50,8 @@ export class LuvsmmAdapter implements ProviderAdapter {
       try {
         data = JSON.parse(responseText);
       } catch (parseErr) {
-        console.error('[LUVSMM ADAPTER] Non-JSON response received:', responseText.slice(0, 300));
-        throw new Error('Provider returned non-JSON response');
+        console.error('[LUVSMM ADAPTER] Non-JSON response received from', cleanUrl, ':', responseText.slice(0, 300));
+        throw new Error(`Provider returned non-JSON response from ${cleanUrl}. Please verify endpoint URL.`);
       }
 
       return data;
@@ -92,13 +99,20 @@ export class LuvsmmAdapter implements ProviderAdapter {
         return { success: false, error: String(data.error) };
       }
       
-      const rawVal = data.balance !== undefined ? data.balance : data.balance_formatted;
+      let rawVal = data.balance !== undefined ? data.balance : data.balance_formatted;
+      if (rawVal === undefined && data.funds !== undefined) {
+        rawVal = data.funds;
+      }
+      if (rawVal === undefined && Array.isArray(data) && data[0] && data[0].balance !== undefined) {
+        rawVal = data[0].balance;
+      }
       if (rawVal === undefined || rawVal === null) {
         return { success: false, error: 'Provider response does not contain a balance field' };
       }
 
       const rawBalStr = String(rawVal).trim();
-      const balance = parseFloat(rawBalStr);
+      const numStr = rawBalStr.replace(/[^0-9.-]/g, '');
+      const balance = parseFloat(numStr);
 
       if (!Number.isFinite(balance) || isNaN(balance) || balance < 0) {
         return { success: false, error: `Invalid balance value returned by provider: "${rawBalStr}"` };
@@ -122,15 +136,19 @@ export class LuvsmmAdapter implements ProviderAdapter {
   async getServices(apiUrl: string, apiKey: string): Promise<{ success: boolean; services: ProviderServiceItem[]; error?: string }> {
     try {
       const data = await this.makeRequest(apiUrl, apiKey, { action: 'services' });
-      if (Array.isArray(data)) {
-        const services: ProviderServiceItem[] = data.map((item: any) => ({
+      const list = Array.isArray(data) 
+        ? data 
+        : (data && Array.isArray(data.services) ? data.services : (data && Array.isArray(data.data) ? data.data : null));
+
+      if (list) {
+        const services: ProviderServiceItem[] = list.map((item: any) => ({
           service: item.service || item.id,
-          name: item.name,
+          name: item.name || '',
           type: item.type || 'Default',
           category: item.category || 'General',
-          rate: parseFloat(item.rate || '0'),
-          min: parseInt(item.min || '10', 10),
-          max: parseInt(item.max || '100000', 10),
+          rate: parseFloat(String(item.rate || '0').replace(/[^0-9.-]/g, '')) || 0,
+          min: parseInt(String(item.min || '10').replace(/[^0-9]/g, ''), 10) || 10,
+          max: parseInt(String(item.max || '100000').replace(/[^0-9]/g, ''), 10) || 100000,
           dripfeed: Boolean(item.dripfeed),
           refill: Boolean(item.refill),
           cancel: Boolean(item.cancel),
@@ -143,7 +161,7 @@ export class LuvsmmAdapter implements ProviderAdapter {
       }
       return { success: false, services: [], error: 'Expected array of services from provider' };
     } catch (err: any) {
-      return { success: false, services: [], error: err.message };
+      return { success: false, services: [], error: err.message || 'Error fetching services from provider' };
     }
   }
 

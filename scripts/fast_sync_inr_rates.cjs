@@ -3,7 +3,7 @@ const crypto = require('crypto');
 
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
+  ssl: { rejectUnauthorized: true },
   connectionTimeoutMillis: 10000
 });
 

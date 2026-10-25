@@ -19,7 +19,7 @@ async function verifySoleLiveBackend() {
   const { db: firestore } = await initializeFirestore();
   const neonPool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: { rejectUnauthorized: true }
   });
 
   const probeKey = `sole_live_probe_${Date.now()}`;

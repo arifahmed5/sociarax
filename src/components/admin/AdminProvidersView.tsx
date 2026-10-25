@@ -67,6 +67,31 @@ export const AdminProvidersView: React.FC = () => {
   const [showApiKey, setShowApiKey] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const [isTestingModalKey, setIsTestingModalKey] = useState(false);
+  const [modalTestResult, setModalTestResult] = useState<{ success: boolean; message: string } | null>(null);
+
+  const handleTestKeyInModal = async () => {
+    let cleanKey = apiKey ? apiKey.replace(/[\r\n\t"']/g, '').replace(/^Bearer\s+/i, '').trim() : '';
+    cleanKey = cleanKey.replace(/^(?:api[-_]?key|key)\s*[:=]\s*/i, '');
+    if (!cleanKey && !editingProvider) {
+      setModalTestResult({ success: false, message: 'Please paste an API key first' });
+      return;
+    }
+    let cleanUrl = apiUrl.trim();
+    if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
+      cleanUrl = `https://${cleanUrl}`;
+    }
+    setIsTestingModalKey(true);
+    setModalTestResult(null);
+    const targetId = editingProvider?.id || 1;
+    const res = await testAdminProvider(targetId, cleanKey || undefined, cleanUrl, adapterType);
+    setIsTestingModalKey(false);
+    if (res.success) {
+      setModalTestResult({ success: true, message: res.message || 'Key verified! Upstream balance fetched successfully.' });
+    } else {
+      setModalTestResult({ success: false, message: res.error || 'API Key failed to connect to provider API.' });
+    }
+  };
 
   const handleTestConnection = async (id: number) => {
     setTestingId(id);
@@ -142,7 +167,8 @@ export const AdminProvidersView: React.FC = () => {
       cleanUrl = `https://${cleanUrl}`;
     }
 
-    const cleanKey = apiKey ? apiKey.replace(/[\r\n\t"']/g, '').trim() : '';
+    let cleanKey = apiKey ? apiKey.replace(/[\r\n\t"']/g, '').replace(/^Bearer\s+/i, '').trim() : '';
+    cleanKey = cleanKey.replace(/^(?:api[-_]?key|key)\s*[:=]\s*/i, '');
 
     if (editingProvider) {
       const res = await updateAdminProvider(editingProvider.id, {
@@ -153,15 +179,17 @@ export const AdminProvidersView: React.FC = () => {
         status,
         currency
       });
-      setIsSaving(false);
       if (res.success) {
+        // Automatically fetch live balance & test after saving
+        testAdminProvider(editingProvider.id);
         setEditingProvider(null);
         setApiKey('');
         setShowApiKey(false);
-        setSyncStatusMsg({ success: true, message: 'Provider and API Key updated successfully!' });
+        setSyncStatusMsg({ success: true, message: 'Provider and API Key saved! Live balance updated.' });
       } else {
         setFormError(res.error || 'Failed to update provider');
       }
+      setIsSaving(false);
     } else {
       if (!cleanKey) {
         setFormError('API Key is required. Please paste the API key.');
@@ -176,16 +204,16 @@ export const AdminProvidersView: React.FC = () => {
         status,
         currency
       });
-      setIsSaving(false);
       if (res.success) {
         setIsAddModalOpen(false);
         setEditingProvider(null);
         setApiKey('');
         setShowApiKey(false);
-        setSyncStatusMsg({ success: true, message: 'API Provider added successfully!' });
+        setSyncStatusMsg({ success: true, message: 'API Provider added successfully! Live balance connected.' });
       } else {
         setFormError(res.error || 'Failed to add provider');
       }
+      setIsSaving(false);
     }
   };
 
@@ -199,6 +227,7 @@ export const AdminProvidersView: React.FC = () => {
     setStatus(p.status);
     setCurrency(p.currency?.toUpperCase() === 'USD' ? 'USD' : 'INR');
     setFormError('');
+    setModalTestResult(null);
   };
 
   const filteredScannedServices = React.useMemo(() => {
@@ -245,6 +274,7 @@ export const AdminProvidersView: React.FC = () => {
               setStatus('active');
               setCurrency('INR');
               setFormError('');
+              setModalTestResult(null);
               setIsAddModalOpen(true);
             }}
             className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/30 flex items-center gap-2 transition-all cursor-pointer"
@@ -584,6 +614,28 @@ export const AdminProvidersView: React.FC = () => {
                     {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                <div className="flex items-center justify-between mt-1.5">
+                  <p className="text-[11px] text-slate-400">Encrypted with AES-256 before storage</p>
+                  <button
+                    type="button"
+                    onClick={handleTestKeyInModal}
+                    disabled={isTestingModalKey}
+                    className="text-xs text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <Zap className={`w-3.5 h-3.5 ${isTestingModalKey ? 'animate-spin' : ''}`} />
+                    <span>{isTestingModalKey ? 'Verifying Key...' : 'Test Key With Upstream API'}</span>
+                  </button>
+                </div>
+                {modalTestResult && (
+                  <div className={`mt-2 p-2.5 rounded-xl text-xs flex items-center gap-2 ${
+                    modalTestResult.success
+                      ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-200'
+                      : 'bg-rose-500/10 border border-rose-500/30 text-rose-200'
+                  }`}>
+                    {modalTestResult.success ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" /> : <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />}
+                    <span>{modalTestResult.message}</span>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">

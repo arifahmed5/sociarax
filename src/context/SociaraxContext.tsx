@@ -97,7 +97,7 @@ interface SociaraxContextType {
   updateAdminProvider: (id: number, data: any) => Promise<{ success: boolean; error?: string }>;
   deleteAdminProvider: (id: number) => Promise<{ success: boolean; message?: string; error?: string }>;
   toggleAdminProviderStatus: (id: number) => Promise<{ success: boolean; message?: string; status?: string; error?: string }>;
-  testAdminProvider: (id: number) => Promise<{ success: boolean; message?: string; balance?: number; rawBalanceString?: string; error?: string }>;
+  testAdminProvider: (id: number, customKey?: string, customUrl?: string, customAdapter?: string) => Promise<{ success: boolean; message?: string; balance?: number; rawBalanceString?: string; error?: string }>;
   scanProviderServices: (id: number) => Promise<{ success: boolean; totalServices?: number; services?: any[]; error?: string }>;
 
   // Users
@@ -805,12 +805,26 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
-  const testAdminProvider = async (id: number) => {
+  const testAdminProvider = async (id: number, customKey?: string, customUrl?: string, customAdapter?: string) => {
     try {
       const token = getEffectiveAdminToken();
+      const payload: Record<string, any> = {};
+      if (customKey && customKey.trim()) {
+        payload.apiKey = customKey.trim();
+      }
+      if (customUrl && customUrl.trim()) {
+        payload.apiUrl = customUrl.trim();
+      }
+      if (customAdapter && customAdapter.trim()) {
+        payload.adapterType = customAdapter.trim();
+      }
       const data = await safeFetchJson(`/api/admin/providers/${id}/test`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}` 
+        },
+        body: JSON.stringify(payload)
       });
       if (data && data.success) {
         await loadAdminProviders();

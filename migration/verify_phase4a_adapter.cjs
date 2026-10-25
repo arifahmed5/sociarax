@@ -40,7 +40,7 @@ async function runPhase4aVerification() {
   console.log('\n[2] Checking Neon PostgreSQL Connection...');
   const pool = new pg.Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: { rejectUnauthorized: true }
   });
   let client;
   try {

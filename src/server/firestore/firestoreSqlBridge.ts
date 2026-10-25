@@ -462,7 +462,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
   // 4. API Providers
   if (primaryTable === 'api_providers' || (!primaryTable && lowerSql.includes('api_providers') && !['orders', 'services', 'wallet_transactions', 'users', 'payment_requests'].includes(primaryTable))) {
     if (lowerSql.startsWith('select')) {
-      if (lowerSql.includes('where id = $1')) {
+      if (lowerSql.includes('where id = $1') || lowerSql.includes('where api_providers.id = $1')) {
         const id = Number(params[0]);
         let found = store.api_providers.filter(p => Number(p.id) === id || String(p.id) === String(params[0]));
         if (found.length === 0 && store.api_providers.length > 0) {
@@ -473,8 +473,14 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       if (lowerSql.includes('where status = $1')) {
         const statusVal = String(params[0] || 'active').toLowerCase();
         let found = store.api_providers
-          .filter(p => String(p.status).toLowerCase() === statusVal)
-          .sort((a, b) => (a.priority || 1) - (b.priority || 1) || (a.id || 0) - (b.id || 0));
+          .filter(p => String(p.status).toLowerCase() === statusVal);
+        if (params[1] !== undefined) {
+          const idVal = Number(params[1]);
+          if (!isNaN(idVal)) {
+            found = found.filter(p => Number(p.id) === idVal || String(p.id) === String(params[1]));
+          }
+        }
+        found.sort((a, b) => (a.priority || 1) - (b.priority || 1) || (a.id || 0) - (b.id || 0));
         if (found.length === 0 && store.api_providers.length > 0) {
           found = store.api_providers;
         }
@@ -708,7 +714,23 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
 
-      // 5d. User login lookup: WHERE LOWER(username) = $1 OR LOWER(email) = $1 (NOT by ID)
+      // 5d. User existence / duplicate check: WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)
+      if (
+        (lowerSql.includes('lower(username) = lower($1) or lower(email) = lower($2)') ||
+         lowerSql.includes('lower(username) = $1 or lower(email) = $2') ||
+         lowerSql.includes('username = $1 or email = $2')) &&
+        params.length >= 2
+      ) {
+        const uName = String(params[0] || '').toLowerCase().trim();
+        const uEmail = String(params[1] || '').toLowerCase().trim();
+        const matches = store.users.filter(u => 
+          (uName && String(u.username || '').toLowerCase() === uName) ||
+          (uEmail && String(u.email || '').toLowerCase() === uEmail)
+        );
+        return { rows: matches, rowCount: matches.length };
+      }
+
+      // 5e. User login lookup: WHERE LOWER(username) = $1 OR LOWER(email) = $1 (single identifier parameter)
       if (
         (lowerSql.includes('lower(username) = $1 or lower(email) = $1') ||
          lowerSql.includes('lower(username) = lower($1) or lower(email) = lower($1)') ||
@@ -785,19 +807,56 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
 
     if (lowerSql.startsWith('insert into users')) {
       const nextId = allocateId('users');
+      const colsMatch = lowerSql.match(/insert\s+into\s+users\s*\(([^)]+)\)/i);
+      let username = '';
+      let email = '';
+      let password_hash = '';
+      let phone: string | null = null;
+      let role = 'user';
+      let referral_code = `SOCX${nextId}${Date.now().toString(36).toUpperCase().slice(-4)}`;
+      let referred_by_id: number | null = null;
+      let wallet_balance = '0.0000';
+      let status = 'active';
+
+      if (colsMatch) {
+        const cols = colsMatch[1].split(',').map(c => c.trim().toLowerCase());
+        cols.forEach((col, idx) => {
+          const val = params[idx];
+          if (col === 'username') username = String(val || '').trim();
+          else if (col === 'email') email = String(val || '').toLowerCase().trim();
+          else if (col === 'phone') phone = val ? String(val).trim() : null;
+          else if (col === 'password_hash') password_hash = String(val || '');
+          else if (col === 'role') role = val ? String(val).trim().toLowerCase() : 'user';
+          else if (col === 'referral_code') referral_code = val ? String(val).trim() : referral_code;
+          else if (col === 'referred_by_id') referred_by_id = val && !isNaN(Number(val)) ? Number(val) : null;
+          else if (col === 'wallet_balance') wallet_balance = val !== undefined ? String(val) : '0.0000';
+          else if (col === 'status') status = val ? String(val).trim().toLowerCase() : 'active';
+        });
+      } else {
+        username = String(params[0] || '').trim();
+        email = String(params[1] || '').toLowerCase().trim();
+        password_hash = String(params[2] || '');
+        role = params[3] ? String(params[3]).trim().toLowerCase() : 'user';
+      }
+
+      // Check owner status
+      if (email === 'arifahmed87204@gmail.com' || username === 'arifahmed56') {
+        role = 'admin';
+      }
+
       const userDoc = {
         id: nextId,
-        username: String(params[0] || ''),
-        email: String(params[1] || '').toLowerCase().trim(),
-        password_hash: String(params[2] || ''),
-        wallet_balance: '0.0000',
+        username,
+        email,
+        password_hash,
+        wallet_balance,
         currency: 'INR',
-        status: 'active',
-        role: 'user',
+        status,
+        role,
         api_key: null,
-        phone: params[3] || null,
-        referral_code: `SOCX${nextId}${Date.now().toString(36).toUpperCase().slice(-4)}`,
-        referred_by_id: params[4] ? Number(params[4]) : null,
+        phone,
+        referral_code,
+        referred_by_id,
         custom_discount_pct: '0.00',
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
@@ -1518,51 +1577,198 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
   // 11. Support Tickets & Messages
   if (lowerSql.includes('support_tickets')) {
     if (lowerSql.startsWith('select')) {
-      const list = [...store.support_tickets].sort((a, b) => (b.id || 0) - (a.id || 0));
-      return { rows: list, rowCount: list.length };
+      let list = [...store.support_tickets];
+      const matchTIdParam = lowerSql.match(/where\s+(?:t\.)?id\s*=\s*\$(\d+)/);
+      const matchTIdLiteral = lowerSql.match(/where\s+(?:t\.)?id\s*=\s*(\d+)/);
+      const matchUIdParam = lowerSql.match(/where\s+(?:t\.)?user_id\s*=\s*\$(\d+)/);
+      const matchUIdLiteral = lowerSql.match(/where\s+(?:t\.)?user_id\s*=\s*(\d+)/);
+
+      if (matchTIdParam) {
+        const targetId = Number(params[Number(matchTIdParam[1]) - 1]);
+        list = list.filter(t => Number(t.id) === targetId);
+      } else if (matchTIdLiteral) {
+        const targetId = Number(matchTIdLiteral[1]);
+        list = list.filter(t => Number(t.id) === targetId);
+      } else if (matchUIdParam) {
+        const targetUserId = Number(params[Number(matchUIdParam[1]) - 1]);
+        list = list.filter(t => Number(t.user_id) === targetUserId);
+      } else if (matchUIdLiteral) {
+        const targetUserId = Number(matchUIdLiteral[1]);
+        list = list.filter(t => Number(t.user_id) === targetUserId);
+      }
+      
+      const enriched = list.map(t => {
+        const u = store.users.find(usr => Number(usr.id) === Number(t.user_id));
+        const msgs = store.ticket_messages.filter(m => Number(m.ticket_id) === Number(t.id));
+        return {
+          ...t,
+          id: Number(t.id),
+          user_id: Number(t.user_id),
+          order_id: t.order_id || null,
+          username: u?.username || 'Client',
+          email: u?.email || '',
+          user_name: u?.username || 'Client',
+          message_count: msgs.length,
+          messageCount: msgs.length,
+          created_at: t.created_at || new Date().toISOString(),
+          updated_at: t.updated_at || t.created_at || new Date().toISOString()
+        };
+      }).sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+
+      return { rows: enriched, rowCount: enriched.length };
     }
+
     if (lowerSql.startsWith('insert into support_tickets')) {
       const nextId = allocateId('support_tickets');
+      let userId = Number(params[0]);
+      let orderId: number | null = null;
+      let subject = '';
+      let category = 'general';
+      let priority = 'medium';
+
+      if (params.length >= 5) {
+        // (user_id, order_id, subject, category, priority)
+        orderId = params[1] ? Number(params[1]) : null;
+        subject = String(params[2] || '');
+        category = String(params[3] || 'order');
+        priority = String(params[4] || 'medium');
+      } else if (params.length === 4) {
+        subject = String(params[1] || '');
+        priority = String(params[2] || 'medium');
+        category = String(params[3] || 'general');
+      } else {
+        subject = String(params[1] || '');
+      }
+
+      const u = store.users.find(usr => Number(usr.id) === userId);
       const ticketDoc = {
         id: nextId,
-        user_id: Number(params[0]),
-        subject: String(params[1] || ''),
+        user_id: userId,
+        order_id: orderId,
+        subject: subject,
+        category: category,
         status: 'open',
-        priority: params[2] || 'normal',
-        category: params[3] || 'general',
+        priority: priority,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
       store.support_tickets.unshift(ticketDoc);
       syncDocToFirestore('support_tickets', String(nextId), ticketDoc);
       saveSnapshotToDisk();
-      return { rows: [ticketDoc], rowCount: 1 };
+
+      const returnedDoc = {
+        ...ticketDoc,
+        username: u?.username || 'Client',
+        email: u?.email || '',
+        message_count: 0
+      };
+      return { rows: [returnedDoc], rowCount: 1 };
+    }
+
+    if (lowerSql.startsWith('update support_tickets')) {
+      let updatedCount = 0;
+      let targetId = 0;
+      let newStatus = '';
+
+      // Pattern: UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP, status = $1 WHERE id = $2
+      if (params.length >= 2) {
+        newStatus = String(params[0] || '').trim();
+        targetId = Number(params[1]);
+      } else if (params.length === 1) {
+        targetId = Number(params[0]);
+      }
+
+      for (const t of store.support_tickets) {
+        if (Number(t.id) === targetId) {
+          if (newStatus) t.status = newStatus;
+          t.updated_at = new Date().toISOString();
+          updatedCount++;
+          syncDocToFirestore('support_tickets', String(t.id), t);
+        }
+      }
+      if (updatedCount > 0) saveSnapshotToDisk();
+      return { rows: [], rowCount: updatedCount };
     }
   }
 
   if (lowerSql.includes('ticket_messages')) {
     if (lowerSql.startsWith('select')) {
-      if (lowerSql.includes('where ticket_id = $1')) {
-        const tId = Number(params[0]);
-        const msgs = store.ticket_messages.filter(m => m.ticket_id === tId).sort((a, b) => (a.id || 0) - (b.id || 0));
-        return { rows: msgs, rowCount: msgs.length };
+      let msgs = [...store.ticket_messages];
+      const matchMsgTIdParam = lowerSql.match(/where\s+ticket_id\s*=\s*\$(\d+)/);
+      const matchMsgTIdLiteral = lowerSql.match(/where\s+ticket_id\s*=\s*(\d+)/);
+      if (matchMsgTIdParam) {
+        const tId = Number(params[Number(matchMsgTIdParam[1]) - 1]);
+        msgs = msgs.filter(m => Number(m.ticket_id) === tId);
+      } else if (matchMsgTIdLiteral) {
+        const tId = Number(matchMsgTIdLiteral[1]);
+        msgs = msgs.filter(m => Number(m.ticket_id) === tId);
       }
-      return { rows: store.ticket_messages, rowCount: store.ticket_messages.length };
+      const formatted = msgs.map(m => {
+        const role = m.sender_role || (m.sender_type === 'admin' ? 'admin' : 'user');
+        const sId = m.sender_id || 0;
+        const u = role === 'user' ? store.users.find(usr => Number(usr.id) === Number(sId)) : null;
+        return {
+          ...m,
+          id: Number(m.id),
+          ticket_id: Number(m.ticket_id),
+          ticketId: Number(m.ticket_id),
+          sender_role: role,
+          senderRole: role,
+          sender_id: sId,
+          senderId: sId,
+          sender_name: role === 'admin' ? 'SociaraX Support (Admin)' : (u?.username ? `@${u.username}` : 'Customer'),
+          senderName: role === 'admin' ? 'SociaraX Support (Admin)' : (u?.username ? `@${u.username}` : 'Customer'),
+          message: m.message || (typeof m.sender_type === 'string' && m.sender_type !== 'user' && m.sender_type !== 'admin' ? m.sender_type : ''),
+          created_at: m.created_at || new Date().toISOString(),
+          createdAt: m.created_at || new Date().toISOString()
+        };
+      }).sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+
+      return { rows: formatted, rowCount: formatted.length };
     }
+
     if (lowerSql.startsWith('insert into ticket_messages')) {
       const nextId = allocateId('ticket_messages');
+      let ticketId = Number(params[0]);
+      let role = 'user';
+      let senderId = 0;
+      let message = '';
+
+      if (params.length === 3) {
+        // ticket_id, sender_id, message (sender_role was 'user' in SQL literal)
+        senderId = Number(params[1] || 0);
+        message = String(params[2] || '');
+        role = 'user';
+      } else if (params.length >= 4) {
+        // ticket_id, sender_role, sender_id, message
+        role = String(params[1] || 'user');
+        senderId = Number(params[2] || 0);
+        message = String(params[3] || '');
+      }
+
+      const u = role === 'user' ? store.users.find(usr => Number(usr.id) === senderId) : null;
       const msgDoc = {
         id: nextId,
-        ticket_id: Number(params[0]),
-        sender_id: Number(params[1] || 0),
-        sender_type: params[2] || 'user',
-        message: String(params[3] || ''),
+        ticket_id: ticketId,
+        sender_id: senderId,
+        sender_role: role,
+        sender_type: role,
+        message: message,
         created_at: new Date().toISOString()
       };
       store.ticket_messages.push(msgDoc);
       syncDocToFirestore('ticket_messages', String(nextId), msgDoc);
       saveSnapshotToDisk();
-      return { rows: [msgDoc], rowCount: 1 };
+
+      const returnedDoc = {
+        ...msgDoc,
+        ticketId,
+        senderRole: role,
+        senderId,
+        senderName: role === 'admin' ? 'SociaraX Support (Admin)' : (u?.username ? `@${u.username}` : 'Customer'),
+        createdAt: msgDoc.created_at
+      };
+      return { rows: [returnedDoc], rowCount: 1 };
     }
   }
 
