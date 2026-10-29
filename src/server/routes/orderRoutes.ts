@@ -4,6 +4,7 @@ import { requireUserAuth, requireAdminAuth } from '../auth';
 import { providerRegistry } from '../providers/providerRegistry';
 import { isCustomCommentsService } from '../../types';
 import { orderSubmissionLimiter, orderConcurrencyLimiter } from '../security/rateLimiter';
+import { executeOrderAutoRefund } from '../backgroundSync';
 
 export const orderRouter = Router();
 
@@ -79,7 +80,10 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
 
     if (serviceRes.rowCount === 0 || serviceRes.rows[0].status !== 'active') {
       await client.query('ROLLBACK');
-      res.status(400).json({ success: false, error: 'Selected service is currently inactive or not found.' });
+      res.status(400).json({ 
+        success: false, 
+        error: 'Selected service has been discontinued or is currently unavailable. Please select an active service.' 
+      });
       return;
     }
 
@@ -508,43 +512,9 @@ async function syncPendingOrdersHelper(db: any, filterUserId?: number): Promise<
               ord.id
             ]);
 
-            // If provider cancelled or refunded an order that was previously active, safely auto-refund customer wallet
-            if ((mappedStatus === 'cancelled' || mappedStatus === 'refunded') && ord.user_id) {
-              try {
-                const ordDetailsRes = await db.query('SELECT charge, status FROM orders WHERE id = $1', [ord.id]);
-                const ordCharge = parseFloat(ordDetailsRes.rows[0]?.charge || '0');
-                if (ordCharge > 0) {
-                  // Check if already refunded
-                  const existingRefund = await db.query(
-                    "SELECT id FROM wallet_transactions WHERE reference_type = 'order' AND reference_id = $1 AND type = 'REFUND'",
-                    [String(ord.id)]
-                  );
-                  if (existingRefund.rowCount === 0) {
-                    const uRes = await db.query('SELECT wallet_balance FROM users WHERE id = $1', [ord.user_id]);
-                    if (uRes.rowCount > 0) {
-                      const balBefore = parseFloat(uRes.rows[0].wallet_balance || '0');
-                      const balAfter = parseFloat((balBefore + ordCharge).toFixed(4));
-                      await db.query('UPDATE users SET wallet_balance = $1 WHERE id = $2', [balAfter, ord.user_id]);
-                      await db.query(`
-                        INSERT INTO wallet_transactions (
-                          user_id, type, amount, balance_before, balance_after, currency,
-                          reference_type, reference_id, description
-                        )
-                        VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
-                      `, [
-                        ord.user_id,
-                        ordCharge,
-                        balBefore,
-                        balAfter,
-                        String(ord.id),
-                        `Auto-refund for Order #${ord.id} (Upstream provider: ${statusRes.status})`
-                      ]);
-                    }
-                  }
-                }
-              } catch (refundErr) {
-                console.error('[AUTO REFUND ERROR ON SYNC]:', refundErr);
-              }
+            // If provider cancelled, failed, or refunded an order, safely auto-refund customer wallet
+            if ((mappedStatus === 'cancelled' || mappedStatus === 'refunded' || mappedStatus === 'failed') && ord.user_id) {
+              await executeOrderAutoRefund(db, ord.id, `Upstream provider status: ${statusRes.status}`);
             }
 
             updated++;
@@ -822,33 +792,13 @@ orderRouter.post('/admin/:id/status', requireAdminAuth, async (req: Request, res
     const order = orderRes.rows[0];
     const charge = parseFloat(order.charge);
 
-    if (refund && (newStatus === 'cancelled' || newStatus === 'refunded') && order.status !== 'refunded') {
-      // Credit user wallet
-      const userRes = await client.query('SELECT wallet_balance FROM users WHERE id = $1 FOR UPDATE', [order.user_id]);
-      const balBefore = parseFloat(userRes.rows[0].wallet_balance);
-      const balAfter = parseFloat((balBefore + charge).toFixed(4));
-
-      await client.query('UPDATE users SET wallet_balance = $1 WHERE id = $2', [balAfter, order.user_id]);
-      
-      await client.query(`
-        INSERT INTO wallet_transactions (
-          user_id, type, amount, balance_before, balance_after, currency,
-          reference_type, reference_id, description
-        )
-        VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
-      `, [
-        order.user_id,
-        charge,
-        balBefore,
-        balAfter,
-        String(order.id),
-        `Admin refund for Order #${order.id}`
-      ]);
-    }
-
     await client.query('UPDATE orders SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [newStatus, orderId]);
-
     await client.query('COMMIT');
+
+    // Auto-refund if status is cancelled, refunded, failed, or refund requested
+    if (refund || newStatus === 'cancelled' || newStatus === 'refunded' || newStatus === 'failed') {
+      await executeOrderAutoRefund(db, orderId, `Admin changed status to ${newStatus}`);
+    }
 
     res.json({ success: true, message: `Order #${orderId} status changed to ${newStatus}` });
   } catch (err: any) {
@@ -932,6 +882,11 @@ orderRouter.post('/admin/sync-status', requireAdminAuth, async (req: Request, re
               statusRes.remains ? parseInt(String(statusRes.remains), 10) : null,
               ord.id
             ]);
+
+            if (mappedStatus === 'cancelled' || mappedStatus === 'refunded' || mappedStatus === 'failed') {
+              await executeOrderAutoRefund(db, ord.id, `Provider batch sync status: ${statusRes.status}`);
+            }
+
             syncedCount++;
           }
         }

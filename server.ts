@@ -19,6 +19,7 @@ try {
 import { checkDbConnection, initializeDatabaseSchema, startNeonKeepAliveHeartbeat } from './src/server/db';
 import { ensureDefaultAdmin } from './src/server/auth';
 import { providerRegistry } from './src/server/providers/providerRegistry';
+import { startBackgroundSyncDaemon } from './src/server/backgroundSync';
 
 import { authRouter } from './src/server/routes/authRoutes';
 import { serviceRouter } from './src/server/routes/serviceRoutes';
@@ -281,6 +282,7 @@ async function startServer() {
       } else {
         console.warn('[SOCIARAX] Database running in resilient local mode:', conn.message);
       }
+      startBackgroundSyncDaemon();
     } catch (initErr) {
       console.warn('[SOCIARAX INITIALIZATION RESILIENCE]:', initErr);
     }

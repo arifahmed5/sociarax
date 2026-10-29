@@ -85,6 +85,7 @@ export interface SociaraxService {
   cancel: boolean;
   dripfeed?: boolean;
   averageTime: string;
+  status?: 'active' | 'inactive';
 }
 
 /**

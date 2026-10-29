@@ -12,7 +12,21 @@
 
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { getFirestoreInstance } from '../firebaseAdmin';
+
+const getModuleDirname = () => {
+  try {
+    if (typeof import.meta !== 'undefined' && import.meta && import.meta.url) {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {}
+  try {
+    if (typeof __dirname !== 'undefined' && __dirname) return __dirname;
+  } catch {}
+  return process.cwd();
+};
+const currentDirname = getModuleDirname();
 
 type FallbackHandler = (text: string, params: any[], err: Error) => Promise<{ rows: any[]; rowCount: number }>;
 let fallbackHandler: FallbackHandler | null = null;
@@ -21,7 +35,13 @@ export function setFirestoreFallbackHandler(handler: FallbackHandler | null) {
   fallbackHandler = handler;
 }
 
-const SNAPSHOT_PATH = path.join(process.cwd(), 'src/server/firestore/live_data_snapshot.json');
+const SNAPSHOT_CANDIDATES = [
+  path.join(process.cwd(), 'src/server/firestore/live_data_snapshot.json'),
+  path.join(process.cwd(), 'dist/live_data_snapshot.json'),
+  path.join(currentDirname, 'live_data_snapshot.json'),
+  path.join(currentDirname, 'firestore/live_data_snapshot.json')
+];
+const SNAPSHOT_PATH = SNAPSHOT_CANDIDATES.find(p => fs.existsSync(p)) || SNAPSHOT_CANDIDATES[0];
 
 // In-Memory Authority Store
 interface DataStore {
@@ -82,7 +102,16 @@ function saveSnapshotToDisk() {
         },
         _counters: store._counters
       };
-      fs.writeFileSync(SNAPSHOT_PATH, JSON.stringify(dump, null, 2), 'utf8');
+      const jsonStr = JSON.stringify(dump, null, 2);
+      fs.writeFileSync(SNAPSHOT_PATH, jsonStr, 'utf8');
+      const srcPath = path.join(process.cwd(), 'src/server/firestore/live_data_snapshot.json');
+      if (srcPath !== SNAPSHOT_PATH && fs.existsSync(path.dirname(srcPath))) {
+        fs.writeFileSync(srcPath, jsonStr, 'utf8');
+      }
+      const distPath = path.join(process.cwd(), 'dist/live_data_snapshot.json');
+      if (distPath !== SNAPSHOT_PATH && fs.existsSync(path.dirname(distPath))) {
+        fs.writeFileSync(distPath, jsonStr, 'utf8');
+      }
     } catch (err: any) {
       console.warn('[STORAGE PERSISTENCE WARNING]:', err?.message);
     }
@@ -937,30 +966,29 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         const s = store.services.find(item => item.id === sId);
         return { rows: s ? [s] : [], rowCount: s ? 1 : 0 };
       }
-      if (lowerSql.includes('where status = $1') || lowerSql.includes("where status = 'active'")) {
-        const active = store.services.filter(s => s.status === 'active');
-        return { rows: active, rowCount: active.length };
+      // Start with all services or active-only if requested
+      let list = [...store.services];
+      if (lowerSql.includes("status = 'active'") || lowerSql.includes('where status = $1')) {
+        list = list.filter(s => s.status === 'active');
       }
 
-      // Admin catalog list or general filtered services
-      let list = [...store.services];
       // Provider filter
-      if (lowerSql.includes('s.provider_id = $')) {
+      if (lowerSql.includes('s.provider_id = $') || lowerSql.includes('provider_id = $')) {
         const provId = params.find(p => typeof p === 'number' || (typeof p === 'string' && /^\d+$/.test(p)));
         if (provId) list = list.filter(s => s.provider_id === Number(provId));
       }
       // Platform filter
-      if (lowerSql.includes('s.platform') && lowerSql.includes('lower(')) {
-        const platParam = params.find(p => typeof p === 'string' && ['instagram', 'youtube', 'facebook', 'telegram', 'tiktok', 'twitter', 'snapchat', 'spotify', 'discord', 'other'].includes(p.toLowerCase()));
+      if (lowerSql.includes('platform') && lowerSql.includes('lower(')) {
+        const platParam = params.find(p => typeof p === 'string' && ['instagram', 'youtube', 'facebook', 'telegram', 'tiktok', 'twitter', 'snapchat', 'spotify', 'discord', 'traffic', 'google', 'other'].includes(p.toLowerCase()));
         if (platParam) list = list.filter(s => String(s.platform || '').toLowerCase() === platParam.toLowerCase());
       }
       // Category filter
-      if (lowerSql.includes('s.category_name = $')) {
+      if (lowerSql.includes('category_name = $')) {
         const catParam = params.find(p => typeof p === 'string' && !p.startsWith('%') && p !== 'active' && p !== 'inactive');
         if (catParam) list = list.filter(s => String(s.category_name || '') === catParam);
       }
       // Status filter
-      if (lowerSql.includes('s.status = $')) {
+      if (lowerSql.includes('status = $') && !lowerSql.includes('where status = $1')) {
         const statParam = params.find(p => typeof p === 'string' && ['active', 'inactive'].includes(p.toLowerCase()));
         if (statParam) list = list.filter(s => String(s.status || '').toLowerCase() === statParam.toLowerCase());
       }
@@ -1705,8 +1733,10 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       }
       const formatted = msgs.map(m => {
         const role = m.sender_role || (m.sender_type === 'admin' ? 'admin' : 'user');
-        const sId = m.sender_id || 0;
-        const u = role === 'user' ? store.users.find(usr => Number(usr.id) === Number(sId)) : null;
+        const sId = Number(m.sender_id || m.user_id || 0);
+        const ticket = store.support_tickets.find(tk => Number(tk.id) === Number(m.ticket_id));
+        const u = role === 'user' ? (store.users.find(usr => Number(usr.id) === sId) || (ticket ? store.users.find(usr => Number(usr.id) === Number(ticket.user_id)) : null)) : null;
+        const customerDisplayName = u?.username ? `@${u.username}` : (u?.email ? `@${u.email.split('@')[0]}` : 'Customer');
         return {
           ...m,
           id: Number(m.id),
@@ -1716,8 +1746,8 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           senderRole: role,
           sender_id: sId,
           senderId: sId,
-          sender_name: role === 'admin' ? 'SociaraX Support (Admin)' : (u?.username ? `@${u.username}` : 'Customer'),
-          senderName: role === 'admin' ? 'SociaraX Support (Admin)' : (u?.username ? `@${u.username}` : 'Customer'),
+          sender_name: role === 'admin' ? 'SociaraX Support (Admin)' : customerDisplayName,
+          senderName: role === 'admin' ? 'SociaraX Support (Admin)' : customerDisplayName,
           message: m.message || (typeof m.sender_type === 'string' && m.sender_type !== 'user' && m.sender_type !== 'admin' ? m.sender_type : ''),
           created_at: m.created_at || new Date().toISOString(),
           createdAt: m.created_at || new Date().toISOString()

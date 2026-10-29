@@ -26,9 +26,13 @@ interface OrdersViewProps {
 }
 
 export const OrdersView: React.FC<OrdersViewProps> = ({ onNavigate, onOpenAuthModal, onReorder, onReport }) => {
-  const { userOrders, formatCurrency, isOrdersLoading, loadUserOrders, syncUserOrders } = useSociarax();
+  const { userOrders, formatCurrency, isOrdersLoading, loadUserOrders, syncUserOrders, services } = useSociarax();
   const { user, userToken } = useAuth();
   const isAuthenticated = Boolean(userToken || user || localStorage.getItem('sociarax_user_token'));
+
+  const activeServiceIds = useMemo(() => {
+    return new Set(services.filter(s => s.status !== 'inactive').map(s => s.id));
+  }, [services]);
 
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -340,13 +344,22 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ onNavigate, onOpenAuthMo
                         </td>
                         <td className="py-3.5 px-4 text-right">
                           <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              onClick={() => onReorder ? onReorder(ord) : onNavigate('new_order')}
-                              className="px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition-colors cursor-pointer"
-                              title="Reorder this service"
-                            >
-                              Reorder
-                            </button>
+                            {(!ord.serviceId || activeServiceIds.has(ord.serviceId)) ? (
+                              <button
+                                onClick={() => onReorder ? onReorder(ord) : onNavigate('new_order')}
+                                className="px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition-colors cursor-pointer"
+                                title="Reorder this service"
+                              >
+                                Reorder
+                              </button>
+                            ) : (
+                              <span
+                                className="px-2.5 py-1 rounded-lg bg-slate-800/80 text-slate-500 border border-slate-700/50 text-[11px] font-medium inline-block select-none cursor-not-allowed"
+                                title="This service has been discontinued by upstream provider and cannot be reordered"
+                              >
+                                Discontinued
+                              </span>
+                            )}
                             <button
                               onClick={() => handleOpenReport(ord)}
                               className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"

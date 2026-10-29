@@ -14,7 +14,9 @@ import {
   ArrowRight,
   Sparkles,
   ShieldCheck,
-  RotateCcw
+  RotateCcw,
+  Search,
+  TrendingDown
 } from 'lucide-react';
 import { ReorderParams, ReorderData, isCustomCommentsService } from '../../types';
 
@@ -41,6 +43,11 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<string>('');
   const [selectedServiceId, setSelectedServiceId] = useState<number | ''>('');
   
+  // Service assistant & fast filtering
+  const [serviceFilterMode, setServiceFilterMode] = useState<'all' | 'cheapest' | 'refill' | 'instant'>('all');
+  const [serviceSearch, setServiceSearch] = useState<string>('');
+  const [reorderDiscontinuedNotice, setReorderDiscontinuedNotice] = useState<string | null>(null);
+
   const [link, setLink] = useState('');
   const [quantity, setQuantity] = useState<number | ''>('');
   const [customComments, setCustomComments] = useState('');
@@ -48,6 +55,12 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [successOrder, setSuccessOrder] = useState<any | null>(null);
+
+  // Reset in-category search and mode on category change
+  useEffect(() => {
+    setServiceSearch('');
+    setServiceFilterMode('all');
+  }, [selectedCategory, selectedPlatform]);
 
   // Robust platform matching engine using the canonical resolvePlatform resolver
   const isServiceMatchingPlatform = (s: any, plat: string) => {
@@ -85,6 +98,50 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
     return platformFilteredServices.filter(s => s.category === selectedCategory);
   }, [platformFilteredServices, selectedCategory]);
 
+  // 4b. Real-time helper filters for services within the selected category
+  const displayServices = useMemo(() => {
+    let list = [...availableServices];
+
+    // Filter by mode
+    if (serviceFilterMode === 'refill') {
+      list = list.filter(s => 
+        s.name.toLowerCase().includes('refill') || 
+        s.name.toLowerCase().includes('guaranteed') || 
+        s.name.toLowerCase().includes('non-drop') ||
+        (s as any).refill === true
+      );
+    } else if (serviceFilterMode === 'instant') {
+      list = list.filter(s => 
+        s.name.toLowerCase().includes('instant') || 
+        s.name.toLowerCase().includes('fast') || 
+        s.name.toLowerCase().includes('speed')
+      );
+    }
+
+    // In-category search keyword
+    if (serviceSearch.trim()) {
+      const q = serviceSearch.trim().toLowerCase();
+      list = list.filter(s => 
+        s.name.toLowerCase().includes(q) || 
+        String(s.id).includes(q) ||
+        (s.description && s.description.toLowerCase().includes(q))
+      );
+    }
+
+    // Sort by cheapest if requested (कम पैसे वाला)
+    if (serviceFilterMode === 'cheapest') {
+      list.sort((a, b) => Number(a.rate) - Number(b.rate));
+    }
+
+    return list;
+  }, [availableServices, serviceFilterMode, serviceSearch]);
+
+  // Cheapest service in currently selected category (कम पैसे वाला)
+  const cheapestServiceInCategory = useMemo(() => {
+    if (!availableServices || availableServices.length === 0) return null;
+    return [...availableServices].reduce((min, s) => Number(s.rate) < Number(min.rate) ? s : min, availableServices[0]);
+  }, [availableServices]);
+
   // 5. Pre-fill from reorderData or preselectedServiceId
   useEffect(() => {
     if (reorderData) {
@@ -96,11 +153,14 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
       }
       if (reorderData.serviceId) {
         const match = services.find(s => s.id === reorderData.serviceId);
-        if (match) {
+        if (match && match.status !== 'inactive') {
           setSelectedPlatform(match.platform || 'all');
           setSelectedCategory(match.category);
           setSelectedServiceId(match.id);
+          setReorderDiscontinuedNotice(null);
           return;
+        } else {
+          setReorderDiscontinuedNotice('The service from your previous order is currently unavailable or has been discontinued by the provider. We have selected the best active service for you.');
         }
       }
       if (reorderData.category) {
@@ -114,24 +174,24 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
 
     if (preselectedServiceId) {
       const match = services.find(s => s.id === preselectedServiceId);
-      if (match) {
+      if (match && match.status !== 'inactive') {
         setSelectedPlatform(match.platform || 'all');
         setSelectedCategory(match.category);
         setSelectedServiceId(match.id);
         return;
       }
     }
-    if (availableServices.length > 0) {
+    if (displayServices.length > 0) {
       setSelectedServiceId(prev => {
-        if (!prev || !availableServices.some(s => s.id === prev)) {
-          return availableServices[0].id;
+        if (!prev || !displayServices.some(s => s.id === prev)) {
+          return displayServices[0].id;
         }
         return prev;
       });
     } else {
       setSelectedServiceId('');
     }
-  }, [reorderData, preselectedServiceId, availableServices, services]);
+  }, [reorderData, preselectedServiceId, displayServices, services]);
 
   // Selected Service Object
   const selectedService = useMemo(() => {
@@ -221,7 +281,10 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
     }
 
     const qty = Number(quantity);
-    if (!selectedService) return;
+    if (!selectedService || selectedService.status === 'inactive') {
+      setErrorMessage('Selected service is discontinued or unavailable. Please choose an active service.');
+      return;
+    }
 
     if (isCustomComments) {
       const commentLines = customComments.split('\n').map(l => l.trim()).filter(l => l.length > 0);
@@ -371,6 +434,16 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
             )}
           </div>
         )}
+        
+        {reorderDiscontinuedNotice && (
+          <div className="mb-6 p-4 rounded-2xl bg-amber-950/60 border border-amber-500/40 text-amber-200 text-xs sm:text-sm flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold text-white">Notice: Discontinued Service</p>
+              <p className="text-amber-300/90 text-xs mt-0.5">{reorderDiscontinuedNotice}</p>
+            </div>
+          </div>
+        )}
 
         {/* Platform Selection Bar */}
         <div className="mb-6">
@@ -448,21 +521,138 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
             </select>
           </div>
 
-          {/* Service Dropdown */}
+          {/* Service Dropdown & Assistant */}
           <div>
-            <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-              3. Service
-            </label>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
+              <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                3. Service
+              </label>
+
+              {/* Fast Filter Chips (कम पैसे वाला / Refill / Fast) */}
+              {availableServices.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setServiceFilterMode('all')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                      serviceFilterMode === 'all'
+                        ? 'bg-indigo-600 text-white font-semibold'
+                        : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    All ({availableServices.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setServiceFilterMode('cheapest');
+                      if (cheapestServiceInCategory) {
+                        setSelectedServiceId(cheapestServiceInCategory.id);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1 ${
+                      serviceFilterMode === 'cheapest'
+                        ? 'bg-emerald-600 text-white font-semibold shadow-xs'
+                        : 'bg-emerald-950/60 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-900/50'
+                    }`}
+                    title="Sort by lowest price (कम पैसे वाला)"
+                  >
+                    <TrendingDown className="w-3 h-3" />
+                    <span>कम पैसे वाला (Lowest Price)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setServiceFilterMode('refill')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1 ${
+                      serviceFilterMode === 'refill'
+                        ? 'bg-indigo-600 text-white font-semibold'
+                        : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="Only show refill/non-drop services"
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>Non-Drop / Refill</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setServiceFilterMode('instant')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1 ${
+                      serviceFilterMode === 'instant'
+                        ? 'bg-indigo-600 text-white font-semibold'
+                        : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="Only show instant/fast delivery services"
+                  >
+                    <Zap className="w-3 h-3" />
+                    <span>Fast / Instant</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* In-category search if more than 5 services */}
+            {availableServices.length > 5 && (
+              <div className="relative mb-2">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={serviceSearch}
+                  onChange={(e) => setServiceSearch(e.target.value)}
+                  placeholder="Search inside this category (e.g. non-drop, cheap, real, speed)..."
+                  className="w-full bg-slate-950/90 border border-slate-800 rounded-xl pl-9 pr-14 py-2 text-xs text-white placeholder-slate-500 focus:outline-hidden focus:border-indigo-500 transition-all"
+                />
+                {serviceSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setServiceSearch('')}
+                    className="absolute right-3 top-2 text-[11px] text-slate-400 hover:text-white"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* 1-Click Recommendation Helper Banner */}
+            {cheapestServiceInCategory && cheapestServiceInCategory.id !== selectedServiceId && (
+              <div className="mb-2.5 p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 flex items-center justify-between gap-3 text-xs animate-in fade-in duration-150">
+                <div className="flex items-center gap-2 text-emerald-300 min-w-0">
+                  <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="truncate">
+                    <strong className="text-white">Cheapest (कम पैसे वाला):</strong> #{cheapestServiceInCategory.id} - {cheapestServiceInCategory.name} at <strong className="text-emerald-200">{formatCurrency(cheapestServiceInCategory.rate)}/1k</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedServiceId(cheapestServiceInCategory.id);
+                    setServiceFilterMode('cheapest');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] shrink-0 transition-colors shadow-xs cursor-pointer flex items-center gap-1"
+                >
+                  <TrendingDown className="w-3 h-3" />
+                  <span>Select</span>
+                </button>
+              </div>
+            )}
+
+            {/* Service Select Dropdown */}
             <select
               value={selectedServiceId}
               onChange={(e) => setSelectedServiceId(Number(e.target.value))}
               className="w-full bg-slate-950 border border-slate-700/80 rounded-xl px-4 py-3 text-sm text-white focus:outline-hidden focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all font-medium"
             >
-              {availableServices.map((srv, idx) => (
-                <option key={`order-srv-${srv.id || idx}-${idx}`} value={srv.id} className="bg-slate-950 text-white">
-                  #{srv.id} - {srv.name} — {formatCurrency(srv.rate)}/1k
+              {displayServices.length === 0 ? (
+                <option value="" disabled className="bg-slate-950 text-slate-400">
+                  No services matching current filter. Click &quot;All&quot; above to view all.
                 </option>
-              ))}
+              ) : (
+                displayServices.map((srv, idx) => (
+                  <option key={`order-srv-${srv.id || idx}-${idx}`} value={srv.id} className="bg-slate-950 text-white">
+                    #{srv.id} - {srv.name} — {formatCurrency(srv.rate)}/1k
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
