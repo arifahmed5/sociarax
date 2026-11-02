@@ -272,35 +272,76 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ onNavigate, onOpen
               </button>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-800 text-slate-400">
-                    <th className="pb-3 font-semibold">Order ID</th>
-                    <th className="pb-3 font-semibold">Service</th>
-                    <th className="pb-3 font-semibold">Quantity</th>
-                    <th className="pb-3 font-semibold">Charge</th>
-                    <th className="pb-3 font-semibold">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {recentOrders.map(ord => (
-                    <tr key={ord.id} className="hover:bg-slate-800/30 transition-colors">
-                      <td className="py-3 font-mono text-slate-300">#{ord.id}</td>
-                      <td className="py-3 max-w-[200px]">
-                        <div className="font-medium text-slate-200 truncate">{ord.serviceName}</div>
-                        <div className="text-[11px] text-slate-500 truncate">{ord.link}</div>
-                      </td>
-                      <td className="py-3 font-mono text-slate-300">{ord.quantity != null ? Number(ord.quantity).toLocaleString() : '-'}</td>
-                      <td className="py-3 font-mono font-bold text-emerald-400">{formatCurrency(ord.charge)}</td>
-                      <td className="py-3">
+            <div>
+              {/* Mobile Recent Orders Cards (< 640px) */}
+              <div className="sm:hidden space-y-2.5">
+                {recentOrders.map(ord => {
+                  const qty = Number(ord.quantity) || 0;
+                  const rem = ord.remains != null ? Number(ord.remains) : null;
+                  const delivered = ord.status === 'completed' ? qty : (rem != null ? Math.max(0, qty - rem) : 0);
+
+                  return (
+                    <div 
+                      key={ord.id}
+                      onClick={() => onNavigate('orders')}
+                      className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/80 hover:border-slate-700 transition-colors cursor-pointer space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-xs font-bold text-white">#{ord.id}</span>
+                          <PlatformBadge service={ord} />
+                        </div>
                         <StatusBadge status={ord.status} />
-                      </td>
+                      </div>
+
+                      <div className="text-xs font-semibold text-slate-200 line-clamp-1">
+                        {ord.serviceName}
+                      </div>
+
+                      <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-900 font-mono">
+                        <span className="text-slate-400">Qty: {qty.toLocaleString()}</span>
+                        {delivered > 0 && (
+                          <span className="text-emerald-400 font-semibold">+{delivered.toLocaleString()} sent</span>
+                        )}
+                        <span className="text-emerald-300 font-bold">{formatCurrency(ord.charge)}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Recent Orders Table (>= 640px) */}
+              <div className="hidden sm:block overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400">
+                      <th className="pb-3 font-semibold">Order ID</th>
+                      <th className="pb-3 font-semibold">Service</th>
+                      <th className="pb-3 font-semibold">Quantity</th>
+                      <th className="pb-3 font-semibold">Charge</th>
+                      <th className="pb-3 font-semibold">Status</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {recentOrders.map(ord => (
+                      <tr key={ord.id} className="hover:bg-slate-800/30 transition-colors">
+                        <td className="py-3 font-mono text-slate-300">#{ord.id}</td>
+                        <td className="py-3 max-w-[200px]">
+                          <div className="font-medium text-slate-200 truncate">{ord.serviceName}</div>
+                          <div className="text-[11px] text-slate-500 truncate">{ord.link}</div>
+                        </td>
+                        <td className="py-3 font-mono text-slate-300">{ord.quantity != null ? Number(ord.quantity).toLocaleString() : '-'}</td>
+                        <td className="py-3 font-mono font-bold text-emerald-400">{formatCurrency(ord.charge)}</td>
+                        <td className="py-3">
+                          <StatusBadge status={ord.status} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
+
           )}
         </div>
       </div>

@@ -14,9 +14,73 @@ import {
   CheckCircle2,
   X,
   Send,
-  LifeBuoy
+  LifeBuoy,
+  Copy,
+  Check,
+  Activity,
+  TrendingUp,
+  Zap
 } from 'lucide-react';
 import { SociaraxOrder } from '../../types';
+
+// Helper to compute live delivery progress and delivered numbers (Kitna Gaya)
+function getOrderDeliveryMetrics(ord: SociaraxOrder) {
+  const qty = Number(ord.quantity) || 0;
+  const status = (ord.status || '').toLowerCase();
+  const start = ord.startCount != null && !isNaN(Number(ord.startCount)) ? Number(ord.startCount) : null;
+  const rem = ord.remains != null && !isNaN(Number(ord.remains)) ? Number(ord.remains) : null;
+
+  let delivered = 0;
+  let pct = 0;
+  let progressText = '';
+
+  if (status === 'completed') {
+    delivered = qty;
+    pct = 100;
+    progressText = `100% Completed (+${qty.toLocaleString()} sent)`;
+  } else if (status === 'in_progress' || status === 'processing' || status === 'partial') {
+    if (rem != null) {
+      delivered = Math.max(0, Math.min(qty, qty - rem));
+      pct = qty > 0 ? Math.min(100, Math.max(5, Math.round((delivered / qty) * 100))) : 0;
+      progressText = `Delivering: +${delivered.toLocaleString()} / ${qty.toLocaleString()} (${pct}%)`;
+    } else {
+      delivered = 0;
+      pct = status === 'in_progress' ? 45 : 20;
+      progressText = status === 'in_progress' ? 'Delivering active...' : 'Queued in delivery network...';
+    }
+  } else if (status === 'pending') {
+    delivered = 0;
+    pct = 5;
+    progressText = 'Order received & queued';
+  } else if (status === 'cancelled' || status === 'failed') {
+    delivered = 0;
+    pct = 0;
+    progressText = 'Order cancelled (refunded)';
+  } else if (status === 'refunded') {
+    delivered = 0;
+    pct = 0;
+    progressText = 'Refunded to wallet balance';
+  } else {
+    delivered = 0;
+    pct = 10;
+    progressText = 'Processing...';
+  }
+
+  const currentCount = start != null ? start + delivered : null;
+
+  return {
+    qty,
+    start,
+    rem,
+    delivered,
+    pct,
+    progressText,
+    currentCount,
+    isCompleted: status === 'completed',
+    isInProgress: status === 'in_progress' || status === 'processing' || status === 'partial',
+    isCancelled: status === 'cancelled' || status === 'failed' || status === 'refunded'
+  };
+}
 
 interface OrdersViewProps {
   onNavigate: (tab: string) => void;
@@ -38,6 +102,19 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ onNavigate, onOpenAuthMo
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [copiedOrderId, setCopiedOrderId] = useState<number | null>(null);
+
+  const handleCopyLink = (orderId: number, link: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        navigator.clipboard.writeText(link);
+        setCopiedOrderId(orderId);
+        setTimeout(() => setCopiedOrderId(null), 2000);
+      }
+    } catch {
+      // Ignore
+    }
+  };
 
   // Report / Complain Modal State
   const [reportingOrder, setReportingOrder] = useState<SociaraxOrder | null>(null);
@@ -282,100 +359,321 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ onNavigate, onOpenAuthMo
                 </button>
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs sm:text-sm">
-                  <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
-                    <tr>
-                      <th className="py-3.5 px-4">Order ID</th>
-                      <th className="py-3.5 px-4">Date</th>
-                      <th className="py-3.5 px-4">Service & Target Link</th>
-                      <th className="py-3.5 px-4">Quantity</th>
-                      <th className="py-3.5 px-4">Charge</th>
-                      <th className="py-3.5 px-4">Start / Remains</th>
-                      <th className="py-3.5 px-4">Status</th>
-                      <th className="py-3.5 px-4 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/60">
-                    {filteredOrders.map(ord => (
-                      <tr key={ord.id} className="hover:bg-slate-800/40 transition-colors">
-                        <td className="py-3.5 px-4 font-mono font-bold text-slate-300">
-                          #{ord.id}
-                        </td>
-                        <td className="py-3.5 px-4 text-slate-400 text-xs whitespace-nowrap">
-                          {new Date(ord.createdAt).toLocaleDateString('en-IN', {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit'
-                          })}
-                        </td>
-                        <td className="py-3.5 px-4 max-w-xs">
-                          <div className="flex items-center gap-2 mb-1">
+              <div>
+                {/* Mobile View: High-Fidelity Mobile Cards (< 768px) */}
+                <div className="md:hidden divide-y divide-slate-800/80 p-3 sm:p-4 space-y-3.5">
+                  {filteredOrders.map(ord => {
+                    const metrics = getOrderDeliveryMetrics(ord);
+                    return (
+                      <div 
+                        key={ord.id} 
+                        className="bg-slate-950/80 border border-slate-800/90 rounded-2xl p-4 space-y-3 shadow-md hover:border-slate-700 transition-colors"
+                      >
+                        {/* Card Header: Order ID, Platform, Date & Status */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-sm text-white">#{ord.id}</span>
                             <PlatformBadge service={ord} />
                           </div>
-                          <div className="font-semibold text-slate-200 truncate">{ord.serviceName}</div>
-                          {ord.link ? (
-                            <a
-                              href={ord.link.startsWith('http') ? ord.link : `https://${ord.link}`}
-                              target="_blank"
-                              rel="noreferrer noopener"
-                              className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 mt-0.5 truncate max-w-[240px]"
-                            >
-                              <span className="truncate">{ord.link}</span>
-                              <ExternalLink className="w-3 h-3 shrink-0" />
-                            </a>
-                          ) : (
-                            <span className="text-[11px] text-slate-500 italic block mt-0.5">No link provided</span>
-                          )}
-                        </td>
-                        <td className="py-3.5 px-4 font-mono text-slate-300 font-bold">
-                          {ord.quantity != null ? Number(ord.quantity).toLocaleString() : '-'}
-                        </td>
-                        <td className="py-3.5 px-4 font-mono font-bold text-emerald-400">
-                          {formatCurrency(ord.charge)}
-                        </td>
-                        <td className="py-3.5 px-4 font-mono text-slate-300 text-xs">
-                          <div>Start: {ord.startCount != null ? Number(ord.startCount).toLocaleString() : '-'}</div>
-                          <div className="text-slate-500">Remains: {ord.remains != null ? Number(ord.remains).toLocaleString() : '-'}</div>
-                        </td>
-                        <td className="py-3.5 px-4">
                           <StatusBadge status={ord.status} />
-                        </td>
-                        <td className="py-3.5 px-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
+                        </div>
+
+                        {/* Service Title */}
+                        <div>
+                          <div className="text-xs sm:text-sm font-bold text-slate-100 line-clamp-2 leading-snug">
+                            {ord.serviceName}
+                          </div>
+                          {ord.category && (
+                            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+                              {ord.category}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Target Link with Copy & Open */}
+                        {ord.link ? (
+                          <div className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-900 border border-slate-800/80 text-[11px]">
+                            <span className="truncate text-indigo-300 font-mono flex-1">
+                              {ord.link}
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                onClick={() => handleCopyLink(ord.id, ord.link)}
+                                className="p-1 text-slate-400 hover:text-white rounded-md transition-colors"
+                                title="Copy link"
+                              >
+                                {copiedOrderId === ord.id ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <a
+                                href={ord.link.startsWith('http') ? ord.link : `https://${ord.link}`}
+                                target="_blank"
+                                rel="noreferrer noopener"
+                                className="p-1 text-slate-400 hover:text-white rounded-md transition-colors"
+                                title="Open link in new tab"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-500 italic block">No link provided</span>
+                        )}
+
+                        {/* Kitna Gaya & Delivery Tracker Box (API Real-Time Count) */}
+                        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3 space-y-2.5">
+                          {/* 3 Key Stats Grid */}
+                          <div className="grid grid-cols-3 gap-2 text-center">
+                            <div className="p-1.5 rounded-lg bg-slate-950/60 border border-slate-800/60">
+                              <span className="block text-[10px] text-slate-400 uppercase tracking-wider">Quantity</span>
+                              <span className="font-mono font-bold text-xs sm:text-sm text-slate-200">
+                                {metrics.qty.toLocaleString()}
+                              </span>
+                            </div>
+
+                            <div className="p-1.5 rounded-lg bg-emerald-950/30 border border-emerald-500/20">
+                              <span className="block text-[10px] text-emerald-400 uppercase tracking-wider font-semibold">Kitna Gaya</span>
+                              <span className="font-mono font-bold text-xs sm:text-sm text-emerald-400 flex items-center justify-center gap-0.5">
+                                <TrendingUp className="w-3 h-3 text-emerald-400" />
+                                +{metrics.delivered.toLocaleString()}
+                              </span>
+                            </div>
+
+                            <div className="p-1.5 rounded-lg bg-slate-950/60 border border-slate-800/60">
+                              <span className="block text-[10px] text-slate-400 uppercase tracking-wider">Charge</span>
+                              <span className="font-mono font-bold text-xs sm:text-sm text-emerald-300">
+                                {formatCurrency(ord.charge)}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Live Progress Bar with % */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-300 font-medium flex items-center gap-1.5">
+                                <Activity className="w-3 h-3 text-indigo-400" />
+                                <span>{metrics.progressText}</span>
+                              </span>
+                              <span className="font-mono font-bold text-emerald-400">{metrics.pct}%</span>
+                            </div>
+                            <div className="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
+                              <div
+                                className={`h-full rounded-full transition-all duration-500 ${
+                                  metrics.isCompleted 
+                                    ? 'bg-gradient-to-r from-emerald-500 to-teal-400' 
+                                    : metrics.isCancelled 
+                                    ? 'bg-rose-500/80' 
+                                    : 'bg-gradient-to-r from-indigo-500 via-sky-400 to-emerald-400'
+                                }`}
+                                style={{ width: `${Math.max(4, metrics.pct)}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Start Count vs Remaining Count Details */}
+                          {(metrics.start != null || metrics.rem != null) && (
+                            <div className="pt-1.5 border-t border-slate-800/70 flex items-center justify-between text-[11px] text-slate-400">
+                              <div>
+                                <span>Start Count: </span>
+                                <strong className="text-slate-200 font-mono">
+                                  {metrics.start != null ? metrics.start.toLocaleString() : 'Syncing...'}
+                                </strong>
+                              </div>
+                              <div>
+                                <span>Remains: </span>
+                                <strong className="text-slate-200 font-mono">
+                                  {metrics.rem != null ? metrics.rem.toLocaleString() : '0'}
+                                </strong>
+                              </div>
+                            </div>
+                          )}
+
+                          {metrics.start != null && (
+                            <div className="text-[10px] text-slate-400 text-center font-mono bg-slate-950/40 py-1 rounded-md">
+                              Total Count: <strong className="text-indigo-300">{metrics.start.toLocaleString()}</strong> ➔ Current Estimate: <strong className="text-emerald-400">~{metrics.currentCount?.toLocaleString()}</strong>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Date and Mobile Action Buttons */}
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="text-[11px] text-slate-500 font-mono">
+                            {new Date(ord.createdAt).toLocaleDateString('en-IN', {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit'
+                            })}
+                          </span>
+
+                          <div className="flex items-center gap-2">
                             {(!ord.serviceId || activeServiceIds.has(ord.serviceId)) ? (
                               <button
                                 onClick={() => onReorder ? onReorder(ord) : onNavigate('new_order')}
-                                className="px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition-colors cursor-pointer"
-                                title="Reorder this service"
+                                className="px-3 py-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
                               >
-                                Reorder
+                                <Zap className="w-3 h-3" />
+                                <span>Reorder</span>
                               </button>
                             ) : (
-                              <span
-                                className="px-2.5 py-1 rounded-lg bg-slate-800/80 text-slate-500 border border-slate-700/50 text-[11px] font-medium inline-block select-none cursor-not-allowed"
-                                title="This service has been discontinued by upstream provider and cannot be reordered"
-                              >
+                              <span className="px-2.5 py-1 rounded-lg bg-slate-800/80 text-slate-500 border border-slate-700/50 text-[11px] font-medium select-none cursor-not-allowed">
                                 Discontinued
                               </span>
                             )}
                             <button
                               onClick={() => handleOpenReport(ord)}
-                              className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
-                              title="Report issue or complain about this order"
+                              className="px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
                             >
                               <AlertCircle className="w-3 h-3" />
                               <span>Report</span>
                             </button>
                           </div>
-                        </td>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop View: Wide Comprehensive Table (>= 768px) */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left text-xs sm:text-sm">
+                    <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
+                      <tr>
+                        <th className="py-3.5 px-4">Order ID</th>
+                        <th className="py-3.5 px-4">Date</th>
+                        <th className="py-3.5 px-4">Service & Target Link</th>
+                        <th className="py-3.5 px-4">Quantity & Charge</th>
+                        <th className="py-3.5 px-4 min-w-[200px]">Kitna Gaya & Delivery Tracker</th>
+                        <th className="py-3.5 px-4">Status</th>
+                        <th className="py-3.5 px-4 text-right">Action</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {filteredOrders.map(ord => {
+                        const metrics = getOrderDeliveryMetrics(ord);
+                        return (
+                          <tr key={ord.id} className="hover:bg-slate-800/40 transition-colors">
+                            <td className="py-3.5 px-4 font-mono font-bold text-slate-300">
+                              #{ord.id}
+                            </td>
+                            <td className="py-3.5 px-4 text-slate-400 text-xs whitespace-nowrap">
+                              {new Date(ord.createdAt).toLocaleDateString('en-IN', {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit'
+                              })}
+                            </td>
+                            <td className="py-3.5 px-4 max-w-xs">
+                              <div className="flex items-center gap-2 mb-1">
+                                <PlatformBadge service={ord} />
+                              </div>
+                              <div className="font-semibold text-slate-200 truncate">{ord.serviceName}</div>
+                              {ord.link ? (
+                                <div className="flex items-center gap-1.5 mt-0.5">
+                                  <a
+                                    href={ord.link.startsWith('http') ? ord.link : `https://${ord.link}`}
+                                    target="_blank"
+                                    rel="noreferrer noopener"
+                                    className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300 truncate max-w-[200px]"
+                                  >
+                                    <span className="truncate">{ord.link}</span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" />
+                                  </a>
+                                  <button
+                                    onClick={() => handleCopyLink(ord.id, ord.link)}
+                                    className="text-slate-500 hover:text-slate-300 p-0.5 cursor-pointer"
+                                    title="Copy link"
+                                  >
+                                    {copiedOrderId === ord.id ? (
+                                      <Check className="w-3 h-3 text-emerald-400" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-[11px] text-slate-500 italic block mt-0.5">No link provided</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 font-mono">
+                              <div className="text-slate-200 font-bold">
+                                {metrics.qty.toLocaleString()} units
+                              </div>
+                              <div className="text-emerald-400 font-semibold text-xs mt-0.5">
+                                {formatCurrency(ord.charge)}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between text-xs font-semibold">
+                                  <span className="text-emerald-400 flex items-center gap-1">
+                                    <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>+{metrics.delivered.toLocaleString()} delivered</span>
+                                  </span>
+                                  <span className="font-mono text-slate-300 text-[11px]">{metrics.pct}%</span>
+                                </div>
+                                <div className="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-500 ${
+                                      metrics.isCompleted 
+                                        ? 'bg-gradient-to-r from-emerald-500 to-teal-400' 
+                                        : metrics.isCancelled 
+                                        ? 'bg-rose-500/80' 
+                                        : 'bg-gradient-to-r from-indigo-500 via-sky-400 to-emerald-400'
+                                    }`}
+                                    style={{ width: `${Math.max(4, metrics.pct)}%` }}
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono">
+                                  <span>Start: {metrics.start != null ? metrics.start.toLocaleString() : '-'}</span>
+                                  <span>Remains: {metrics.rem != null ? metrics.rem.toLocaleString() : '0'}</span>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <StatusBadge status={ord.status} />
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="flex items-center justify-end gap-1.5">
+                                {(!ord.serviceId || activeServiceIds.has(ord.serviceId)) ? (
+                                  <button
+                                    onClick={() => onReorder ? onReorder(ord) : onNavigate('new_order')}
+                                    className="px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30 text-xs font-semibold transition-colors cursor-pointer"
+                                    title="Reorder this service"
+                                  >
+                                    Reorder
+                                  </button>
+                                ) : (
+                                  <span
+                                    className="px-2.5 py-1 rounded-lg bg-slate-800/80 text-slate-500 border border-slate-700/50 text-[11px] font-medium inline-block select-none cursor-not-allowed"
+                                    title="This service is currently discontinued and cannot be reordered"
+                                  >
+                                    Discontinued
+                                  </span>
+                                )}
+                                <button
+                                  onClick={() => handleOpenReport(ord)}
+                                  className="px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
+                                  title="Report issue or complain about this order"
+                                >
+                                  <AlertCircle className="w-3 h-3" />
+                                  <span>Report</span>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
+
           </div>
         </>
       )}

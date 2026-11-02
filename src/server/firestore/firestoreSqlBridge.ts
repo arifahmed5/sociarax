@@ -77,44 +77,52 @@ const store: DataStore = {
 };
 
 let isInitialized = false;
-let saveDebounceTimer: NodeJS.Timeout | null = null;
+let saveDebounceTimer: any = null;
 
-function saveSnapshotToDisk() {
+export function saveSnapshotToDiskImmediate() {
+  if (saveDebounceTimer) {
+    clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
+  }
+  try {
+    const dump = {
+      exportedAt: new Date().toISOString(),
+      tables: {
+        system_settings: store.system_settings,
+        users: store.users,
+        admin_security: store.admin_security,
+        api_providers: store.api_providers,
+        service_categories: store.service_categories,
+        services: store.services,
+        orders: store.orders,
+        wallet_transactions: store.wallet_transactions,
+        payment_requests: store.payment_requests,
+        support_tickets: store.support_tickets,
+        ticket_messages: store.ticket_messages,
+        user_banners: store.user_banners
+      },
+      _counters: store._counters
+    };
+    const jsonStr = JSON.stringify(dump, null, 2);
+    fs.writeFileSync(SNAPSHOT_PATH, jsonStr, 'utf8');
+    const srcPath = path.join(process.cwd(), 'src/server/firestore/live_data_snapshot.json');
+    if (srcPath !== SNAPSHOT_PATH && fs.existsSync(path.dirname(srcPath))) {
+      fs.writeFileSync(srcPath, jsonStr, 'utf8');
+    }
+    const distPath = path.join(process.cwd(), 'dist/live_data_snapshot.json');
+    if (distPath !== SNAPSHOT_PATH && fs.existsSync(path.dirname(distPath))) {
+      fs.writeFileSync(distPath, jsonStr, 'utf8');
+    }
+  } catch (err: any) {
+    console.warn('[STORAGE PERSISTENCE WARNING]:', err?.message);
+  }
+}
+
+export function saveSnapshotToDisk() {
   if (saveDebounceTimer) return;
   saveDebounceTimer = setTimeout(() => {
     saveDebounceTimer = null;
-    try {
-      const dump = {
-        exportedAt: new Date().toISOString(),
-        tables: {
-          system_settings: store.system_settings,
-          users: store.users,
-          admin_security: store.admin_security,
-          api_providers: store.api_providers,
-          service_categories: store.service_categories,
-          services: store.services,
-          orders: store.orders,
-          wallet_transactions: store.wallet_transactions,
-          payment_requests: store.payment_requests,
-          support_tickets: store.support_tickets,
-          ticket_messages: store.ticket_messages,
-          user_banners: store.user_banners
-        },
-        _counters: store._counters
-      };
-      const jsonStr = JSON.stringify(dump, null, 2);
-      fs.writeFileSync(SNAPSHOT_PATH, jsonStr, 'utf8');
-      const srcPath = path.join(process.cwd(), 'src/server/firestore/live_data_snapshot.json');
-      if (srcPath !== SNAPSHOT_PATH && fs.existsSync(path.dirname(srcPath))) {
-        fs.writeFileSync(srcPath, jsonStr, 'utf8');
-      }
-      const distPath = path.join(process.cwd(), 'dist/live_data_snapshot.json');
-      if (distPath !== SNAPSHOT_PATH && fs.existsSync(path.dirname(distPath))) {
-        fs.writeFileSync(distPath, jsonStr, 'utf8');
-      }
-    } catch (err: any) {
-      console.warn('[STORAGE PERSISTENCE WARNING]:', err?.message);
-    }
+    saveSnapshotToDiskImmediate();
   }, 1000);
 }
 
@@ -319,7 +327,7 @@ const periodicSyncInterval = setInterval(() => {
 }, 30000);
 if (periodicSyncInterval.unref) periodicSyncInterval.unref();
 
-export { syncDocToFirestore, deleteDocFromFirestore, allocateId, saveSnapshotToDisk };
+export { syncDocToFirestore, deleteDocFromFirestore, allocateId };
 
 export function getDataStore(): DataStore {
   initStore();

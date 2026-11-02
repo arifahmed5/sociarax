@@ -1457,7 +1457,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onOpenAdminAuth }) => {
       <footer className="w-full border-t border-slate-900 bg-slate-950 py-5 text-xs text-slate-500 overflow-x-hidden">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left">
           <div>
-            © {new Date().getFullYear()} SociaraX. All rights reserved. Automated SMM provider engine.
+            © {new Date().getFullYear()} SociaraX. All rights reserved. Automated Social Media Growth Engine.
           </div>
 
           <div className="flex items-center gap-4 text-slate-600">

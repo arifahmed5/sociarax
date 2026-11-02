@@ -668,13 +668,67 @@ export const WalletView: React.FC<WalletViewProps> = ({ onOpenAuthModal }) => {
 
       {/* Pending Deposit Requests Table */}
       {userDepositRequests.length > 0 && (
-        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl">
+        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4 sm:p-6 shadow-2xl">
           <h3 className="text-sm font-bold text-white mb-4 flex items-center gap-2">
             <Clock className="w-4 h-4 text-amber-400" />
             <span>Your Deposit Verification Requests</span>
           </h3>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Deposit Request Cards (sm:hidden) */}
+          <div className="space-y-3 sm:hidden">
+            {userDepositRequests.map(req => (
+              <div key={req.id} className="bg-slate-950 border border-slate-800/80 rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-400 font-medium">
+                    {new Date(req.createdAt).toLocaleDateString('en-IN', {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit'
+                    })}
+                  </span>
+                  <div>
+                    {req.status === 'approved' ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[11px] font-semibold">
+                        <CheckCircle2 className="w-3 h-3" /> Approved
+                      </span>
+                    ) : req.status === 'rejected' ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-400 border border-rose-500/30 text-[11px] font-semibold" title={req.rejectionReason}>
+                        Rejected
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30 text-[11px] font-semibold">
+                        <Clock className="w-3 h-3" /> In Verification
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-1 border-t border-slate-800/50">
+                  <div>
+                    <span className="text-[10px] text-slate-500 uppercase tracking-wider block">Amount</span>
+                    <span className="text-base font-bold font-mono text-emerald-400">
+                      {formatCurrency(req.amount)}
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] text-slate-500 uppercase tracking-wider block">Method</span>
+                    <span className="text-xs font-semibold uppercase text-slate-300">
+                      {req.method}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bg-slate-900/80 rounded-xl px-3 py-2 flex items-center justify-between text-xs">
+                  <span className="text-slate-400 text-[11px]">UTR / Ref:</span>
+                  <span className="font-mono text-slate-200 select-all font-medium truncate max-w-[180px]">{req.utr}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Desktop Table (hidden sm:block) */}
+          <div className="hidden sm:block overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-800 text-slate-400">
                 <tr>
@@ -725,7 +779,7 @@ export const WalletView: React.FC<WalletViewProps> = ({ onOpenAuthModal }) => {
       )}
 
       {/* Complete Wallet Transactions Ledger */}
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl">
+      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4 sm:p-6 shadow-2xl">
         <h3 className="text-sm font-bold text-white mb-4 flex items-center gap-2">
           <CreditCard className="w-4 h-4 text-indigo-400" />
           <span>Wallet Ledger & Transaction History</span>
@@ -736,55 +790,106 @@ export const WalletView: React.FC<WalletViewProps> = ({ onOpenAuthModal }) => {
             No transactions recorded yet in your wallet ledger.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs sm:text-sm">
-              <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
-                <tr>
-                  <th className="py-3 px-4">Date</th>
-                  <th className="py-3 px-4">Type</th>
-                  <th className="py-3 px-4">Amount</th>
-                  <th className="py-3 px-4">Balance After</th>
-                  <th className="py-3 px-4">Description</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {userTransactions.map(tx => {
-                  const isCredit = tx.type === 'DEPOSIT_APPROVED' || tx.type === 'REFUND' || tx.amount > 0;
-                  return (
-                    <tr key={tx.id} className="hover:bg-slate-800/30 transition-colors">
-                      <td className="py-3 px-4 text-slate-400 text-xs whitespace-nowrap">
+          <>
+            {/* Mobile Transaction Cards (sm:hidden) */}
+            <div className="space-y-3 sm:hidden">
+              {userTransactions.map(tx => {
+                const isCredit = tx.type === 'DEPOSIT_APPROVED' || tx.type === 'REFUND' || tx.amount > 0;
+                return (
+                  <div key={tx.id} className="bg-slate-950 border border-slate-800/80 rounded-2xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold ${
+                        isCredit ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/10 text-rose-400 border border-rose-500/30'
+                      }`}>
+                        {isCredit ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                        {tx.type}
+                      </span>
+                      <span className="text-[11px] text-slate-400">
                         {new Date(tx.createdAt).toLocaleDateString('en-IN', {
                           month: 'short',
                           day: 'numeric',
                           hour: '2-digit',
                           minute: '2-digit'
                         })}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold ${
-                          isCredit ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/10 text-rose-400 border border-rose-500/30'
-                        }`}>
-                          {isCredit ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
-                          {tx.type}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 font-mono font-bold">
-                        <span className={isCredit ? 'text-emerald-400' : 'text-rose-400'}>
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1">
+                      <div>
+                        <span className="text-[10px] text-slate-500 block uppercase">Amount</span>
+                        <span className={`font-mono font-bold text-base ${isCredit ? 'text-emerald-400' : 'text-rose-400'}`}>
                           {isCredit ? '+' : '-'}{formatCurrency(Math.abs(tx.amount))}
                         </span>
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-300">
-                        {formatCurrency(tx.balanceAfter)}
-                      </td>
-                      <td className="py-3 px-4 text-slate-300 text-xs">
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[10px] text-slate-500 block uppercase">Balance After</span>
+                        <span className="font-mono text-xs font-semibold text-slate-300">
+                          {formatCurrency(tx.balanceAfter)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {tx.description && (
+                      <p className="text-[11px] text-slate-400 bg-slate-900/60 rounded-xl px-2.5 py-1.5 border border-slate-800/40">
                         {tx.description}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Table (hidden sm:block) */}
+            <div className="hidden sm:block overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
+                  <tr>
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Type</th>
+                    <th className="py-3 px-4">Amount</th>
+                    <th className="py-3 px-4">Balance After</th>
+                    <th className="py-3 px-4">Description</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {userTransactions.map(tx => {
+                    const isCredit = tx.type === 'DEPOSIT_APPROVED' || tx.type === 'REFUND' || tx.amount > 0;
+                    return (
+                      <tr key={tx.id} className="hover:bg-slate-800/30 transition-colors">
+                        <td className="py-3 px-4 text-slate-400 text-xs whitespace-nowrap">
+                          {new Date(tx.createdAt).toLocaleDateString('en-IN', {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit'
+                          })}
+                        </td>
+                        <td className="py-3 px-4">
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold ${
+                            isCredit ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/10 text-rose-400 border border-rose-500/30'
+                          }`}>
+                            {isCredit ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                            {tx.type}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 font-mono font-bold">
+                          <span className={isCredit ? 'text-emerald-400' : 'text-rose-400'}>
+                            {isCredit ? '+' : '-'}{formatCurrency(Math.abs(tx.amount))}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-300">
+                          {formatCurrency(tx.balanceAfter)}
+                        </td>
+                        <td className="py-3 px-4 text-slate-300 text-xs">
+                          {tx.description}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
     </div>

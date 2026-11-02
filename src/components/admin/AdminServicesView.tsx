@@ -21,7 +21,8 @@ import {
   Filter,
   Check,
   Power,
-  Zap
+  Zap,
+  AlertTriangle
 } from 'lucide-react';
 
 export const AdminServicesView: React.FC = () => {
@@ -55,14 +56,23 @@ export const AdminServicesView: React.FC = () => {
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
   const [syncStep, setSyncStep] = useState<number>(1);
   const [syncStats, setSyncStats] = useState<{
-    totalFetched: number;
-    activeCount: number;
-    deactivatedCount: number;
-    added: number;
-    updated: number;
-    usdToInrRate: number;
-    markupPct: number;
-    providerName: string;
+    totalFetched?: number;
+    totalValidProviderServices?: number;
+    activeCount?: number;
+    inactiveCount?: number;
+    deactivatedCount?: number;
+    added?: number;
+    updated?: number;
+    reactivated?: number;
+    unchanged?: number;
+    skipped?: number;
+    finalLocalCount?: number;
+    missingProviderIds?: string[];
+    duplicateProviderIds?: string[];
+    parityAchieved?: boolean;
+    usdToInrRate?: number;
+    markupPct?: number;
+    providerName?: string;
   } | null>(null);
 
   // Add Service Modal State
@@ -998,42 +1008,80 @@ export const AdminServicesView: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 text-xs">
-                  <div className="bg-slate-950 p-3.5 rounded-2xl border border-slate-800">
-                    <span className="text-slate-400 block text-[11px]">Active & Live Services</span>
-                    <span className="text-xl font-mono font-bold text-emerald-400">
-                      {syncStats.activeCount?.toLocaleString()}
+                {/* Parity Status Badge */}
+                <div className={`p-3 rounded-xl border flex items-center justify-between text-xs font-semibold ${
+                  syncStats.parityAchieved
+                    ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
+                    : 'bg-rose-500/10 border-rose-500/20 text-rose-400'
+                }`}>
+                  <span className="flex items-center gap-1.5">
+                    {syncStats.parityAchieved ? <Check className="w-4 h-4 text-emerald-400" /> : <AlertTriangle className="w-4 h-4 text-rose-400" />}
+                    <span>{syncStats.parityAchieved ? '100% Provider Catalog Parity Verified' : 'Catalog Parity Mismatch'}</span>
+                  </span>
+                  <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-900 border border-slate-800">
+                    {syncStats.finalLocalCount} local vs {syncStats.totalValidProviderServices || syncStats.totalFetched} upstream
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                  <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
+                    <span className="text-slate-400 block text-[11px]">Active & Live</span>
+                    <span className="text-lg font-mono font-bold text-emerald-400">
+                      {(syncStats.activeCount || 0).toLocaleString()}
                     </span>
-                    <span className="text-[10px] text-slate-500 block mt-0.5">Live on your website</span>
+                    <span className="text-[10px] text-slate-500 block mt-0.5">Live on website</span>
                   </div>
 
-                  <div className="bg-slate-950 p-3.5 rounded-2xl border border-slate-800">
-                    <span className="text-slate-400 block text-[11px]">Discontinued / Closed Services</span>
-                    <span className="text-xl font-mono font-bold text-rose-400">
-                      {syncStats.deactivatedCount?.toLocaleString()}
+                  <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
+                    <span className="text-slate-400 block text-[11px]">Discontinued / Closed</span>
+                    <span className="text-lg font-mono font-bold text-rose-400">
+                      {(syncStats.deactivatedCount || syncStats.inactiveCount || 0).toLocaleString()}
                     </span>
-                    <span className="text-[10px] text-rose-400/80 block mt-0.5">Bandh Ho Gaya (Set Inactive)</span>
+                    <span className="text-[10px] text-rose-400/80 block mt-0.5">Set Inactive (Safe)</span>
                   </div>
 
-                  <div className="bg-slate-950 p-3.5 rounded-2xl border border-slate-800">
-                    <span className="text-slate-400 block text-[11px]">New Services Imported</span>
-                    <span className="text-xl font-mono font-bold text-sky-400">
-                      +{syncStats.added?.toLocaleString()}
+                  <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
+                    <span className="text-slate-400 block text-[11px]">Newly Imported</span>
+                    <span className="text-lg font-mono font-bold text-sky-400">
+                      +{(syncStats.added || 0).toLocaleString()}
                     </span>
-                    <span className="text-[10px] text-slate-500 block mt-0.5">Added to your catalog</span>
+                    <span className="text-[10px] text-slate-500 block mt-0.5">Added to catalog</span>
                   </div>
 
-                  <div className="bg-slate-950 p-3.5 rounded-2xl border border-slate-800">
-                    <span className="text-slate-400 block text-[11px]">Total Upstream Catalog</span>
-                    <span className="text-xl font-mono font-bold text-indigo-300">
-                      {syncStats.totalFetched?.toLocaleString()}
+                  <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
+                    <span className="text-slate-400 block text-[11px]">Updated Rates & Limits</span>
+                    <span className="text-lg font-mono font-bold text-indigo-300">
+                      {(syncStats.updated || 0).toLocaleString()}
+                    </span>
+                    <span className="text-[10px] text-slate-500 block mt-0.5">{syncStats.reactivated || 0} reactivated</span>
+                  </div>
+
+                  <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
+                    <span className="text-slate-400 block text-[11px]">Unchanged Records</span>
+                    <span className="text-lg font-mono font-bold text-slate-300">
+                      {(syncStats.unchanged || 0).toLocaleString()}
+                    </span>
+                    <span className="text-[10px] text-slate-500 block mt-0.5">Already in sync</span>
+                  </div>
+
+                  <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
+                    <span className="text-slate-400 block text-[11px]">Total Provider Catalog</span>
+                    <span className="text-lg font-mono font-bold text-amber-300">
+                      {(syncStats.totalValidProviderServices || syncStats.totalFetched || 0).toLocaleString()}
                     </span>
                     <span className="text-[10px] text-slate-500 block mt-0.5">₹{syncStats.usdToInrRate}/$ exchange</span>
                   </div>
                 </div>
 
+                {syncStats.missingProviderIds && syncStats.missingProviderIds.length > 0 && (
+                  <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-[11px] text-rose-300">
+                    ⚠️ Missing IDs: {syncStats.missingProviderIds.slice(0, 10).join(', ')}
+                    {syncStats.missingProviderIds.length > 10 ? ` (+${syncStats.missingProviderIds.length - 10} more)` : ''}
+                  </div>
+                )}
+
                 <div className="p-3 bg-slate-950/80 border border-slate-800 rounded-xl text-[11px] text-slate-300">
-                  💡 <strong>100% Real Accuracy:</strong> Jo services provider API me bandh ho gayi theen, wo aapke panel me bhi <span className="text-rose-400 font-semibold">Bandh / Inactive</span> ho gayi hain taaki koi invalid order na lage.
+                  💡 <strong>100% Real Parity:</strong> All provider services are verified directly in the database. Discontinued services remain preserved in inactive state for historical order integrity.
                 </div>
 
                 <div className="flex items-center gap-3 pt-2">

@@ -183,7 +183,7 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
       await client.query('ROLLBACK');
       res.status(400).json({ 
         success: false, 
-        error: 'Price protection notice: Provider rate has been updated. Please refresh your page to see the latest rate.' 
+        error: 'Price protection notice: Service rate has been updated. Please refresh your page to see the latest rate.' 
       });
       return;
     }
@@ -364,7 +364,7 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
                 balBeforeRefund,
                 balAfterRefund,
                 String(createdOrder.id),
-                `Auto-refund for Order #${createdOrder.id} (Provider rejected order)`
+                `Auto-refund for Order #${createdOrder.id} (Order unfulfilled - balance refunded)`
               ]);
 
               await refundClient.query('COMMIT');
@@ -414,7 +414,7 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
             balBeforeRefund,
             balAfterRefund,
             String(createdOrder.id),
-            `Auto-refund for Order #${createdOrder.id} (Provider connection failure: ${provErr.message || 'Error'})`
+            `Auto-refund for Order #${createdOrder.id} (Order unfulfilled - balance refunded)`
           ]);
 
           await refundClient.query('COMMIT');
@@ -427,7 +427,7 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
 
         res.status(400).json({
           success: false,
-          error: `Provider communication error (${provErr.message || 'Network error'}). Your wallet has been fully refunded.`,
+          error: 'Order could not be processed at this moment. Your wallet has been fully refunded.',
           orderId: createdOrder.id,
           refunded: true
         });
@@ -514,7 +514,7 @@ async function syncPendingOrdersHelper(db: any, filterUserId?: number): Promise<
 
             // If provider cancelled, failed, or refunded an order, safely auto-refund customer wallet
             if ((mappedStatus === 'cancelled' || mappedStatus === 'refunded' || mappedStatus === 'failed') && ord.user_id) {
-              await executeOrderAutoRefund(db, ord.id, `Upstream provider status: ${statusRes.status}`);
+              await executeOrderAutoRefund(db, ord.id, 'Order cancelled');
             }
 
             updated++;
@@ -606,8 +606,6 @@ orderRouter.get('/', requireUserAuth, async (req: Request, res: Response): Promi
         quantity: row.quantity,
         charge: parseFloat(row.charge),
         status: row.status,
-        providerStatus: row.provider_status || undefined,
-        providerOrderId: row.provider_order_id || undefined,
         startCount: row.start_count,
         remains: row.remains,
         createdAt: row.created_at,
@@ -635,7 +633,7 @@ orderRouter.post('/sync', requireUserAuth, async (req: Request, res: Response): 
     const updatedCount = await syncPendingOrdersHelper(db, user.id);
     res.json({
       success: true,
-      message: `Live API status sync complete. ${updatedCount} order(s) updated from upstream provider.`,
+      message: updatedCount > 0 ? `Order status refreshed. ${updatedCount} order(s) updated.` : 'All orders are up to date.',
       updatedCount
     });
   } catch (err: any) {

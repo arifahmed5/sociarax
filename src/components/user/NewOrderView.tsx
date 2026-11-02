@@ -160,7 +160,7 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
           setReorderDiscontinuedNotice(null);
           return;
         } else {
-          setReorderDiscontinuedNotice('The service from your previous order is currently unavailable or has been discontinued by the provider. We have selected the best active service for you.');
+          setReorderDiscontinuedNotice('The service from your previous order is currently unavailable or has been discontinued. We have selected the best active service for you.');
         }
       }
       if (reorderData.category) {
@@ -394,7 +394,7 @@ export const NewOrderView: React.FC<NewOrderViewProps> = ({
                     {successOrder.serviceName} • {successOrder.quantity != null ? Number(successOrder.quantity).toLocaleString() : 0} units • {formatCurrency(successOrder.charge)}
                   </span>
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                    Status: {successOrder.status === 'pending' ? 'API Pending (Queued)' : successOrder.status}
+                    Status: {successOrder.status === 'pending' ? 'Queued (In Progress)' : successOrder.status}
                   </span>
                 </div>
               </div>

@@ -75,6 +75,19 @@ walletRouter.get('/transactions', requireUserAuth, async (req: Request, res: Res
           displayDesc = (row.description || 'SociaraX Wallet Credit').replace(/Admin Adjustment:?/gi, 'SociaraX Credit:');
         }
 
+        // Cleanse any internal provider/upstream terminology from customer wallet view
+        if (displayDesc) {
+          displayDesc = displayDesc
+            .replace(/\(Provider rejected order\)/gi, '(Order unfulfilled - balance refunded)')
+            .replace(/\(Provider connection failure:[^)]*\)/gi, '(Order unfulfilled - balance refunded)')
+            .replace(/\(Provider status:[^)]*\)/gi, '(Order cancelled - balance refunded)')
+            .replace(/\(Upstream provider status:[^)]*\)/gi, '(Order cancelled - balance refunded)')
+            .replace(/\(Watchdog auto-refund for order status:[^)]*\)/gi, '(Order cancelled - balance refunded)')
+            .replace(/\bLuvSMM\b/gi, 'SociaraX')
+            .replace(/\bupstream provider\b/gi, 'system')
+            .replace(/\bprovider\b/gi, 'network');
+        }
+
         return {
           id: row.id,
           type: displayType,

@@ -160,80 +160,159 @@ export const ServicesView: React.FC<ServicesViewProps> = ({ onSelectServiceForOr
             <p className="text-xs text-slate-500 mt-1">Try clearing your search or selecting a different platform.</p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs sm:text-sm">
-              <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
-                <tr>
-                  <th className="py-3.5 px-4">ID</th>
-                  <th className="py-3.5 px-4">Service Name</th>
-                  <th className="py-3.5 px-4">Rate / 1000</th>
-                  <th className="py-3.5 px-4">Min / Max</th>
-                  <th className="py-3.5 px-4">Avg Speed</th>
-                  <th className="py-3.5 px-4">Refill</th>
-                  <th className="py-3.5 px-4 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {paginatedServices.map((srv, idx) => (
-                  <tr key={`srv-${srv.id || idx}-${idx}`} className="hover:bg-slate-800/40 transition-colors">
-                    <td className="py-3.5 px-4 font-mono font-bold text-slate-400">
-                      #{srv.id}
-                    </td>
-                    <td className="py-3.5 px-4 max-w-sm">
-                      <div className="flex items-center gap-2 mb-1">
-                        <PlatformBadge service={srv} />
-                        <span className="text-[11px] text-slate-400 truncate">{srv.category}</span>
+          <div>
+            {/* Mobile View: High-Fidelity Service Cards (< 768px) */}
+            <div className="md:hidden divide-y divide-slate-800/80 p-3 sm:p-4 space-y-3">
+              {paginatedServices.map((srv, idx) => (
+                <div 
+                  key={`srv-m-${srv.id || idx}-${idx}`}
+                  className="bg-slate-950/80 border border-slate-800/90 rounded-2xl p-4 space-y-3 shadow-md hover:border-slate-700 transition-colors"
+                >
+                  {/* Card Header: Service ID, Platform & Category */}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-slate-400">#{srv.id}</span>
+                      <PlatformBadge service={srv} />
+                    </div>
+                    {srv.refill ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-400 text-[11px] font-semibold bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
+                        <CheckCircle2 className="w-3 h-3" />
+                        <span>30d Refill</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-slate-500 text-[11px] bg-slate-900 border border-slate-800 px-2 py-0.5 rounded-full">
+                        <XCircle className="w-3 h-3" />
+                        <span>No Refill</span>
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Service Title & Category */}
+                  <div>
+                    <div className="text-xs sm:text-sm font-bold text-slate-100 leading-snug">
+                      {srv.name}
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {srv.category}
+                    </div>
+                    {srv.description && (
+                      <div className="text-[11px] text-slate-400 mt-1 line-clamp-2 bg-slate-900/60 p-2 rounded-lg border border-slate-800/60">
+                        {srv.description}
                       </div>
-                      <div className="font-semibold text-slate-100">{srv.name}</div>
-                      {srv.description && (
-                        <div className="text-[11px] text-slate-400 mt-0.5 line-clamp-1">
-                          {srv.description}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="font-bold text-emerald-400 font-mono text-sm">
+                    )}
+                  </div>
+
+                  {/* 3-Col Stats Grid */}
+                  <div className="grid grid-cols-3 gap-2 bg-slate-900/80 border border-slate-800/90 p-2.5 rounded-xl text-center">
+                    <div>
+                      <span className="block text-[10px] text-slate-400 uppercase">Rate / 1k</span>
+                      <span className="font-mono font-bold text-xs sm:text-sm text-emerald-400">
                         {formatCurrency(srv.rate)}
-                      </div>
-                      <span className="text-[10px] text-slate-500">per 1k</span>
-                    </td>
-                    <td className="py-3.5 px-4 font-mono text-slate-300">
-                      <div>{srv.min != null ? Number(srv.min).toLocaleString() : '-'}</div>
-                      <div className="text-[11px] text-slate-500">{srv.max != null ? Number(srv.max).toLocaleString() : '-'}</div>
-                    </td>
-                    <td className="py-3.5 px-4 text-slate-300">
-                      <div className="flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5 text-indigo-400" />
-                        <span>{srv.averageTime || 'Instant'}</span>
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      {srv.refill ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-400 text-xs font-medium">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>30d Refill</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-slate-500 text-xs">
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>No Refill</span>
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4 text-right">
-                      <button
-                        onClick={() => onSelectServiceForOrder(srv.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition-all cursor-pointer"
-                      >
-                        <span>Order</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-slate-400 uppercase">Min / Max</span>
+                      <span className="font-mono text-slate-300 text-[11px] block truncate">
+                        {srv.min != null ? Number(srv.min).toLocaleString() : '-'} - {srv.max != null ? Number(srv.max).toLocaleString() : '-'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] text-slate-400 uppercase">Speed</span>
+                      <span className="text-indigo-300 text-[11px] font-medium block truncate">
+                        {srv.averageTime || 'Instant'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Order Button */}
+                  <button
+                    onClick={() => onSelectServiceForOrder(srv.id)}
+                    className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-md shadow-indigo-600/20 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <span>Place Order for #{srv.id}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop View: Wide Comprehensive Table (>= 768px) */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
+                  <tr>
+                    <th className="py-3.5 px-4">ID</th>
+                    <th className="py-3.5 px-4">Service Name</th>
+                    <th className="py-3.5 px-4">Rate / 1000</th>
+                    <th className="py-3.5 px-4">Min / Max</th>
+                    <th className="py-3.5 px-4">Avg Speed</th>
+                    <th className="py-3.5 px-4">Refill</th>
+                    <th className="py-3.5 px-4 text-right">Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {paginatedServices.map((srv, idx) => (
+                    <tr key={`srv-${srv.id || idx}-${idx}`} className="hover:bg-slate-800/40 transition-colors">
+                      <td className="py-3.5 px-4 font-mono font-bold text-slate-400">
+                        #{srv.id}
+                      </td>
+                      <td className="py-3.5 px-4 max-w-sm">
+                        <div className="flex items-center gap-2 mb-1">
+                          <PlatformBadge service={srv} />
+                          <span className="text-[11px] text-slate-400 truncate">{srv.category}</span>
+                        </div>
+                        <div className="font-semibold text-slate-100">{srv.name}</div>
+                        {srv.description && (
+                          <div className="text-[11px] text-slate-400 mt-0.5 line-clamp-1">
+                            {srv.description}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="font-bold text-emerald-400 font-mono text-sm">
+                          {formatCurrency(srv.rate)}
+                        </div>
+                        <span className="text-[10px] text-slate-500">per 1k</span>
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-slate-300">
+                        <div>{srv.min != null ? Number(srv.min).toLocaleString() : '-'}</div>
+                        <div className="text-[11px] text-slate-500">{srv.max != null ? Number(srv.max).toLocaleString() : '-'}</div>
+                      </td>
+                      <td className="py-3.5 px-4 text-slate-300">
+                        <div className="flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5 text-indigo-400" />
+                          <span>{srv.averageTime || 'Instant'}</span>
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        {srv.refill ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-400 text-xs font-medium">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>30d Refill</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-slate-500 text-xs">
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>No Refill</span>
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-right">
+                        <button
+                          onClick={() => onSelectServiceForOrder(srv.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-md shadow-indigo-600/20 transition-all cursor-pointer"
+                        >
+                          <span>Order</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
+
         )}
 
         {/* User Catalog Pagination Bar */}

@@ -11,7 +11,7 @@
 
 import { getDbPool } from './db';
 import { providerRegistry } from './providers/providerRegistry';
-import { getDataStore, syncDocToFirestore, allocateId, saveSnapshotToDisk } from './firestore/firestoreSqlBridge';
+import { getDataStore, syncDocToFirestore, allocateId, saveSnapshotToDisk, saveSnapshotToDiskImmediate } from './firestore/firestoreSqlBridge';
 import { invalidatePublicServicesCache } from './routes/serviceRoutes';
 
 let isSyncRunning = false;
@@ -83,9 +83,9 @@ export async function executeOrderAutoRefund(
 }
 
 /**
- * Auto-detect and deactivate discontinued provider services
+ * Auto-detect and deactivate discontinued provider services and import newly added ones
  */
-export async function triggerProviderAutoSync(): Promise<{ success: boolean; active?: number; deactivated?: number; error?: string }> {
+export async function triggerProviderAutoSync(): Promise<{ success: boolean; active?: number; deactivated?: number; added?: number; error?: string }> {
   if (isSyncRunning) return { success: false, error: 'Sync already in progress' };
   isSyncRunning = true;
 
@@ -104,7 +104,9 @@ export async function triggerProviderAutoSync(): Promise<{ success: boolean; act
     const store = getDataStore();
     const liveMap = new Map<string, any>();
     for (const s of srvRes.services) {
-      liveMap.set(String(s.service), s);
+      if (s && (s.service || s.service === 0)) {
+        liveMap.set(String(s.service).trim(), s);
+      }
     }
 
     // USD to INR rate
@@ -113,9 +115,14 @@ export async function triggerProviderAutoSync(): Promise<{ success: boolean; act
 
     let activeCount = 0;
     let deactivatedCount = 0;
+    let addedCount = 0;
+    const existingIds = new Set<string>();
 
     for (const s of store.services) {
       const pId = String(s.provider_service_id || '').trim();
+      if (pId) {
+        existingIds.add(pId);
+      }
       if (pId && liveMap.has(pId)) {
         const liveItem = liveMap.get(pId);
         s.status = 'active';
@@ -132,21 +139,71 @@ export async function triggerProviderAutoSync(): Promise<{ success: boolean; act
         s.refill_available = Boolean(liveItem.refill);
         s.cancel_available = Boolean(liveItem.cancel);
         s.updated_at = new Date().toISOString();
+        syncDocToFirestore('services', String(s.id), s);
         activeCount++;
       } else if (pId && !liveMap.has(pId)) {
         if (s.status !== 'inactive') {
           s.status = 'inactive';
           s.updated_at = new Date().toISOString();
+          syncDocToFirestore('services', String(s.id), s);
           deactivatedCount++;
         }
       }
     }
 
-    saveSnapshotToDisk();
-    invalidatePublicServicesCache();
-    console.log(`[AUTO-PROVIDER-SYNC COMPLETED] ${activeCount} active services verified. ${deactivatedCount} discontinued/closed services marked inactive (auto-hidden from users).`);
+    // Import newly added services from liveMap
+    for (const [pId, liveItem] of liveMap.entries()) {
+      if (!existingIds.has(pId)) {
+        const provRateUsd = parseFloat(String(liveItem.rate)) || 0;
+        const provRateInr = Number((provRateUsd * usdRate).toFixed(4));
+        const sellingPrice = provRateInr > 0 ? Number((provRateInr * 1.35).toFixed(4)) : 10;
+        const categoryName = liveItem.category || 'General Services';
+        const lowerName = `${liveItem.name} ${categoryName}`.toLowerCase();
+        let platform = 'other';
+        if (lowerName.includes('instagram') || lowerName.includes('ig ') || lowerName.includes('insta')) platform = 'instagram';
+        else if (lowerName.includes('youtube') || lowerName.includes('yt ')) platform = 'youtube';
+        else if (lowerName.includes('facebook') || lowerName.includes('fb ')) platform = 'facebook';
+        else if (lowerName.includes('telegram') || lowerName.includes('tg ')) platform = 'telegram';
+        else if (lowerName.includes('tiktok')) platform = 'tiktok';
+        else if (lowerName.includes('twitter') || lowerName.includes(' x ')) platform = 'twitter';
+        else if (lowerName.includes('snapchat')) platform = 'snapchat';
+        else if (lowerName.includes('spotify')) platform = 'spotify';
 
-    return { success: true, active: activeCount, deactivated: deactivatedCount };
+        const nextId = allocateId('services');
+        const newDoc = {
+          id: nextId,
+          name: liveItem.name || '',
+          category_name: categoryName,
+          platform,
+          description: liveItem.description || '',
+          type: liveItem.type || 'Default',
+          min_quantity: parseInt(String(liveItem.min), 10) || 10,
+          max_quantity: parseInt(String(liveItem.max), 10) || 100000,
+          provider_rate: provRateInr,
+          provider_rate_usd: provRateUsd,
+          rate_per_1000: sellingPrice,
+          markup_percentage: 35,
+          refill_available: Boolean(liveItem.refill),
+          cancel_available: Boolean(liveItem.cancel),
+          average_time: 'Instant - 1 Hour',
+          status: 'active',
+          provider_id: prov.id,
+          provider_service_id: pId,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        };
+        store.services.push(newDoc);
+        syncDocToFirestore('services', String(nextId), newDoc);
+        addedCount++;
+        activeCount++;
+      }
+    }
+
+    saveSnapshotToDiskImmediate();
+    invalidatePublicServicesCache();
+    console.log(`[AUTO-PROVIDER-SYNC COMPLETED] ${activeCount} active services verified (+${addedCount} imported). ${deactivatedCount} discontinued/closed services marked inactive.`);
+
+    return { success: true, active: activeCount, deactivated: deactivatedCount, added: addedCount };
   } catch (err: any) {
     console.warn('[AUTO-PROVIDER-SYNC NOTICE]:', err?.message || err);
     return { success: false, error: err?.message || 'Sync exception' };

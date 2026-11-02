@@ -435,6 +435,8 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ...ord,
           quantity: ord.quantity != null ? Number(ord.quantity) : 0,
           charge: ord.charge != null ? Number(ord.charge) : 0,
+          startCount: ord.startCount != null ? Number(ord.startCount) : undefined,
+          remains: ord.remains != null ? Number(ord.remains) : undefined,
           platform: resolvePlatform(ord),
           providerStatus: ord.providerStatus || undefined,
           providerOrderId: ord.providerOrderId ? String(ord.providerOrderId) : undefined

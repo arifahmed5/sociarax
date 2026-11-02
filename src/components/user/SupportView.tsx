@@ -391,49 +391,84 @@ export const SupportView: React.FC<SupportViewProps> = ({ initialOrderId }) => {
               <p className="text-xs text-slate-500 mt-1">Have any questions about an order or payment? Open a ticket!</p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs sm:text-sm">
-                <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
-                  <tr>
-                    <th className="py-3.5 px-4">Ticket ID</th>
-                    <th className="py-3.5 px-4">Subject</th>
-                    <th className="py-3.5 px-4">Category</th>
-                    <th className="py-3.5 px-4">Status</th>
-                    <th className="py-3.5 px-4">Last Updated</th>
-                    <th className="py-3.5 px-4 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {tickets.map(t => (
-                    <tr key={t.id} className="hover:bg-slate-800/40 transition-colors">
-                      <td className="py-3.5 px-4 font-mono font-bold text-slate-400">#{t.id}</td>
-                      <td className="py-3.5 px-4 font-semibold text-slate-200">{t.subject}</td>
-                      <td className="py-3.5 px-4 capitalize text-slate-400">{t.category}</td>
-                      <td className="py-3.5 px-4">
-                        <span className={`inline-flex px-2 py-0.5 rounded text-xs font-medium border ${
-                          t.status === 'resolved' || t.status === 'closed'
-                            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                            : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
-                        }`}>
-                          {t.status}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-4 text-slate-400 text-xs">
-                        {new Date(t.updatedAt).toLocaleDateString()}
-                      </td>
-                      <td className="py-3.5 px-4 text-right">
-                        <button
-                          onClick={() => loadTicketMessages(t)}
-                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
-                        >
-                          View Thread ({t.messageCount})
-                        </button>
-                      </td>
+            <>
+              {/* Mobile Ticket Cards (sm:hidden) */}
+              <div className="space-y-3 p-4 sm:hidden">
+                {tickets.map(t => (
+                  <div key={t.id} className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-bold text-xs text-indigo-400">#{t.id}</span>
+                      <span className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                        t.status === 'resolved' || t.status === 'closed'
+                          ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                          : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                      }`}>
+                        {t.status}
+                      </span>
+                    </div>
+
+                    <h4 className="text-sm font-bold text-white line-clamp-2">{t.subject}</h4>
+
+                    <div className="flex items-center justify-between text-xs text-slate-400 pt-1">
+                      <span className="capitalize">{t.category}</span>
+                      <span>{new Date(t.updatedAt).toLocaleDateString()}</span>
+                    </div>
+
+                    <button
+                      onClick={() => loadTicketMessages(t)}
+                      className="w-full mt-2 py-2.5 px-3 bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/30 text-indigo-300 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <span>View Discussion Thread ({t.messageCount})</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Table (hidden sm:block) */}
+              <div className="hidden sm:block overflow-x-auto">
+                <table className="w-full text-left text-xs sm:text-sm">
+                  <thead className="bg-slate-950 text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-slate-800">
+                    <tr>
+                      <th className="py-3.5 px-4">Ticket ID</th>
+                      <th className="py-3.5 px-4">Subject</th>
+                      <th className="py-3.5 px-4">Category</th>
+                      <th className="py-3.5 px-4">Status</th>
+                      <th className="py-3.5 px-4">Last Updated</th>
+                      <th className="py-3.5 px-4 text-right">Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {tickets.map(t => (
+                      <tr key={t.id} className="hover:bg-slate-800/40 transition-colors">
+                        <td className="py-3.5 px-4 font-mono font-bold text-slate-400">#{t.id}</td>
+                        <td className="py-3.5 px-4 font-semibold text-slate-200">{t.subject}</td>
+                        <td className="py-3.5 px-4 capitalize text-slate-400">{t.category}</td>
+                        <td className="py-3.5 px-4">
+                          <span className={`inline-flex px-2 py-0.5 rounded text-xs font-medium border ${
+                            t.status === 'resolved' || t.status === 'closed'
+                              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                              : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                          }`}>
+                            {t.status}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-4 text-slate-400 text-xs">
+                          {new Date(t.updatedAt).toLocaleDateString()}
+                        </td>
+                        <td className="py-3.5 px-4 text-right">
+                          <button
+                            onClick={() => loadTicketMessages(t)}
+                            className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                          >
+                            View Thread ({t.messageCount})
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       )}
