@@ -13,7 +13,8 @@ import {
   AlertCircle,
   ArrowLeft,
   ShieldCheck,
-  ExternalLink
+  ExternalLink,
+  X
 } from 'lucide-react';
 
 interface SupportViewProps {
@@ -315,15 +316,27 @@ export const SupportView: React.FC<SupportViewProps> = ({ initialOrderId }) => {
         <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-6">
           <div className="flex items-center justify-between border-b border-slate-800 pb-4">
             <button
+              type="button"
               onClick={() => setSelectedTicket(null)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-white"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 px-3 py-1.5 rounded-xl border border-slate-700 transition-all cursor-pointer"
             >
-              <ArrowLeft className="w-4 h-4" />
+              <ArrowLeft className="w-4 h-4 text-indigo-400" />
               <span>Back to Tickets</span>
             </button>
-            <span className="text-xs font-semibold uppercase px-2.5 py-0.5 rounded bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
-              {selectedTicket.status}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold uppercase px-2.5 py-0.5 rounded bg-indigo-500/10 text-indigo-400 border border-indigo-500/30">
+                {selectedTicket.status}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedTicket(null)}
+                className="w-8 h-8 flex items-center justify-center text-slate-400 hover:text-white bg-slate-800 hover:bg-rose-500/20 hover:text-rose-400 border border-slate-700 rounded-lg transition-all cursor-pointer"
+                title="Back to Tickets (Esc)"
+                aria-label="Back to tickets"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           <div>

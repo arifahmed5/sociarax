@@ -340,11 +340,22 @@ export const AdminOrdersView: React.FC = () => {
 
       {/* Live Provider Verification Modal */}
       {verifyingOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs">
-          <div className="bg-slate-900 border border-indigo-500/40 rounded-3xl max-w-lg w-full p-6 shadow-2xl relative space-y-4">
+        <div 
+          className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md overflow-y-auto"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setVerifyingOrder(null);
+          }}
+        >
+          <div 
+            className="bg-slate-900 border border-indigo-500/40 rounded-3xl max-w-lg w-full p-5 sm:p-6 shadow-2xl relative space-y-4 my-auto max-h-[94dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
+              type="button"
               onClick={() => setVerifyingOrder(null)}
-              className="absolute top-4 right-4 text-slate-400 hover:text-white p-1 rounded-lg"
+              className="absolute top-4 right-4 w-9 h-9 flex items-center justify-center text-slate-400 hover:text-white bg-slate-800 hover:bg-rose-500/20 hover:text-rose-400 border border-slate-700 rounded-xl transition-all cursor-pointer"
+              title="Close (Esc)"
+              aria-label="Close verification modal"
             >
               <X className="w-5 h-5" />
             </button>
@@ -431,11 +442,22 @@ export const AdminOrdersView: React.FC = () => {
 
       {/* Edit Order Modal */}
       {editingOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs">
-          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-6 shadow-2xl relative">
+        <div 
+          className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md overflow-y-auto"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditingOrder(null);
+          }}
+        >
+          <div 
+            className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl relative my-auto max-h-[94dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
+              type="button"
               onClick={() => setEditingOrder(null)}
-              className="absolute top-4 right-4 text-slate-400 hover:text-white p-1 rounded-lg"
+              className="absolute top-4 right-4 w-9 h-9 flex items-center justify-center text-slate-400 hover:text-white bg-slate-800 hover:bg-rose-500/20 hover:text-rose-400 border border-slate-700 rounded-xl transition-all cursor-pointer"
+              title="Close (Esc)"
+              aria-label="Close edit modal"
             >
               <X className="w-5 h-5" />
             </button>

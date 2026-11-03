@@ -17,7 +17,8 @@ import {
   Check, 
   ShieldCheck, 
   Sparkles,
-  ShoppingBag
+  ShoppingBag,
+  ArrowLeft
 } from 'lucide-react';
 
 export const AdminSupportView: React.FC = () => {
@@ -83,6 +84,26 @@ export const AdminSupportView: React.FC = () => {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [ticketMessages]);
+
+  // Handle Escape key & body scroll locking when modal is open
+  useEffect(() => {
+    if (!selectedTicket) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedTicket(null);
+      }
+    };
+
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.body.style.overflow = originalOverflow;
+    };
+  }, [selectedTicket]);
 
   // Quick reply macro presets
   const quickMacros = [
@@ -505,15 +526,35 @@ export const AdminSupportView: React.FC = () => {
 
       {/* Conversation Thread & Reply Modal */}
       {selectedTicket && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-3xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+        <div 
+          className="fixed inset-0 z-[100] flex items-center justify-center p-0 sm:p-4 bg-black/85 backdrop-blur-md overflow-hidden animate-fadeIn"
+          onClick={() => setSelectedTicket(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div 
+            className="bg-slate-900 border-0 sm:border border-slate-800 rounded-none sm:rounded-3xl w-full max-w-3xl h-full sm:h-[90vh] sm:max-h-[850px] flex flex-col shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
             {/* Modal Header */}
-            <div className="p-4 sm:p-5 border-b border-slate-800 flex items-start justify-between gap-4 bg-slate-950/60">
-              <div className="space-y-1">
+            <div className="shrink-0 p-3.5 sm:p-5 border-b border-slate-800 bg-slate-950/85">
+              <div className="flex items-center justify-between gap-2.5 mb-2.5">
+                {/* Left: Mobile Back Button / Ticket ID */}
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-mono font-bold text-white text-sm bg-slate-800 px-2.5 py-0.5 rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTicket(null)}
+                    className="flex sm:hidden items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 active:scale-95 transition-all cursor-pointer"
+                    aria-label="Go back"
+                  >
+                    <ArrowLeft className="w-4 h-4 text-indigo-400" />
+                    <span>Back</span>
+                  </button>
+
+                  <span className="font-mono font-bold text-white text-xs sm:text-sm bg-slate-800 px-2.5 py-1 rounded-md">
                     Ticket #{selectedTicket.id}
                   </span>
+
                   <span className={`text-[11px] font-semibold uppercase px-2 py-0.5 rounded border ${
                     selectedTicket.status === 'open'
                       ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
@@ -525,53 +566,71 @@ export const AdminSupportView: React.FC = () => {
                   }`}>
                     {selectedTicket.status}
                   </span>
-                  <span className="text-[11px] px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 capitalize font-medium">
+
+                  <span className="hidden sm:inline-block text-[11px] px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 capitalize font-medium">
                     {selectedTicket.category}
                   </span>
+
                   {selectedTicket.orderId && (
-                    <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
+                    <span className="hidden sm:inline-block text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
                       Order: #{selectedTicket.orderId}
                     </span>
                   )}
                 </div>
 
-                <h2 className="text-base sm:text-lg font-bold text-white">{selectedTicket.subject}</h2>
-                <div className="text-xs text-slate-400 flex items-center gap-3">
+                {/* Right: Status Switcher & Prominent Cross Close Button */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <select
+                    value={selectedTicket.status}
+                    onChange={(e) => handleStatusChange(selectedTicket.id, e.target.value)}
+                    className="bg-slate-800 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 font-semibold cursor-pointer focus:border-indigo-500"
+                  >
+                    <option value="open">Open</option>
+                    <option value="pending">Pending</option>
+                    <option value="resolved">Resolved</option>
+                    <option value="closed">Closed</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTicket(null)}
+                    className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center text-slate-200 hover:text-white bg-slate-800 hover:bg-rose-600/30 hover:text-rose-400 border border-slate-700 hover:border-rose-500/40 rounded-xl transition-all cursor-pointer shadow-sm active:scale-95"
+                    title="Close ticket (Esc)"
+                    aria-label="Close conversation"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Subject & Customer Details */}
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 sm:hidden flex-wrap text-[11px]">
+                  <span className="px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 capitalize font-medium">
+                    {selectedTicket.category}
+                  </span>
+                  {selectedTicket.orderId && (
+                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
+                      Order: #{selectedTicket.orderId}
+                    </span>
+                  )}
+                </div>
+
+                <h2 className="text-sm sm:text-base font-bold text-white break-words line-clamp-2">{selectedTicket.subject}</h2>
+                <div className="text-[11px] sm:text-xs text-slate-400 flex items-center gap-3 flex-wrap">
                   <span>Customer: <strong className="text-indigo-400 font-bold">{selectedTicket.username ? `@${selectedTicket.username}` : ((selectedTicket as any).userName || 'Customer')}</strong></span>
                   {selectedTicket.email && (
-                    <span>Email: <strong className="text-slate-300">{selectedTicket.email}</strong></span>
+                    <span className="truncate max-w-[200px]">Email: <strong className="text-slate-300">{selectedTicket.email}</strong></span>
                   )}
                   {selectedTicket.userId && (
                     <span className="text-[10px] text-slate-500 font-mono">UID: #{selectedTicket.userId}</span>
                   )}
                 </div>
               </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                {/* Status Switcher in Modal Header */}
-                <select
-                  value={selectedTicket.status}
-                  onChange={(e) => handleStatusChange(selectedTicket.id, e.target.value)}
-                  className="bg-slate-800 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 font-semibold cursor-pointer focus:border-indigo-500"
-                >
-                  <option value="open">Open</option>
-                  <option value="pending">Pending</option>
-                  <option value="resolved">Resolved</option>
-                  <option value="closed">Closed</option>
-                </select>
-
-                <button
-                  onClick={() => setSelectedTicket(null)}
-                  className="p-2 text-slate-400 hover:text-white bg-slate-800/80 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
-                  title="Close conversation"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
             </div>
 
             {/* Conversation Messages Thread */}
-            <div className="flex-1 p-4 sm:p-6 overflow-y-auto space-y-4 bg-slate-950/40">
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-5 space-y-3.5 bg-slate-950/40">
               {isMessagesLoading ? (
                 <div className="text-center py-12">
                   <RefreshCw className="w-6 h-6 animate-spin text-indigo-400 mx-auto mb-2" />
@@ -610,7 +669,7 @@ export const AdminSupportView: React.FC = () => {
                         </span>
                       </div>
 
-                      <div className={`p-4 rounded-2xl text-xs sm:text-sm whitespace-pre-wrap ${
+                      <div className={`p-3.5 sm:p-4 rounded-2xl text-xs sm:text-sm whitespace-pre-wrap ${
                         isAdmin
                           ? 'bg-indigo-950/70 border border-indigo-500/30 text-indigo-100 rounded-tr-xs'
                           : 'bg-slate-900 border border-slate-800 text-slate-200 rounded-tl-xs'
@@ -625,7 +684,7 @@ export const AdminSupportView: React.FC = () => {
             </div>
 
             {/* Quick Macro Presets */}
-            <div className="p-3 bg-slate-950/80 border-t border-slate-800 flex items-center gap-2 overflow-x-auto scrollbar-none">
+            <div className="shrink-0 p-2.5 sm:p-3 bg-slate-950/80 border-t border-slate-800 flex items-center gap-2 overflow-x-auto scrollbar-none">
               <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap flex items-center gap-1">
                 <Sparkles className="w-3 h-3 text-indigo-400" />
                 Quick Macros:
@@ -643,14 +702,14 @@ export const AdminSupportView: React.FC = () => {
             </div>
 
             {/* Reply Composer Form */}
-            <form onSubmit={handleSendReply} className="p-4 sm:p-5 border-t border-slate-800 bg-slate-950 space-y-3">
+            <form onSubmit={handleSendReply} className="shrink-0 p-3 sm:p-5 border-t border-slate-800 bg-slate-950 space-y-3">
               <textarea
-                rows={3}
+                rows={2}
                 required
                 value={replyText}
                 onChange={(e) => setReplyText(e.target.value)}
                 placeholder="Type your response to the customer here..."
-                className="w-full bg-slate-900 border border-slate-750 focus:border-indigo-500 rounded-2xl p-3.5 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none transition-colors"
+                className="w-full bg-slate-900 border border-slate-750 focus:border-indigo-500 rounded-2xl p-3 text-xs sm:text-sm text-slate-100 placeholder-slate-500 focus:outline-none transition-colors"
               />
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -661,10 +720,18 @@ export const AdminSupportView: React.FC = () => {
                     onChange={(e) => setAutoResolveOnReply(e.target.checked)}
                     className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-indigo-600 focus:ring-0"
                   />
-                  <span>Mark ticket as <strong className="text-emerald-400">Resolved</strong> after sending reply</span>
+                  <span>Mark ticket as <strong className="text-emerald-400">Resolved</strong> after reply</span>
                 </label>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTicket(null)}
+                    className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+                  >
+                    Close View
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => handleStatusChange(selectedTicket.id, 'resolved')}

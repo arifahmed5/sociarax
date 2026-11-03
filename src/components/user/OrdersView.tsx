@@ -163,6 +163,26 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ onNavigate, onOpenAuthMo
     setReportSuccessTicketId(null);
   };
 
+  // Close report modal on Escape key & lock background scrolling
+  useEffect(() => {
+    if (!reportingOrder) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleCloseReport();
+      }
+    };
+
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.body.style.overflow = originalOverflow;
+    };
+  }, [reportingOrder]);
+
   const handleQuickReason = (cat: 'order' | 'speedup' | 'refill' | 'other', text: string) => {
     setReportCategory(cat);
     setReportMessage(prev => prev ? `${prev}\n${text}` : text);
@@ -680,11 +700,24 @@ export const OrdersView: React.FC<OrdersViewProps> = ({ onNavigate, onOpenAuthMo
 
       {/* Report / Complain Modal */}
       {reportingOrder && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-5 relative">
+        <div 
+          className="fixed inset-0 z-[100] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-200"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) handleCloseReport();
+          }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div 
+            className="bg-slate-900 border border-slate-800 rounded-3xl max-w-lg w-full p-5 sm:p-6 shadow-2xl space-y-4 relative my-auto max-h-[94dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
+              type="button"
               onClick={handleCloseReport}
-              className="absolute top-5 right-5 p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              className="absolute top-4 right-4 sm:top-5 sm:right-5 w-9 h-9 flex items-center justify-center rounded-xl text-slate-300 hover:text-white bg-slate-800 hover:bg-rose-600/30 hover:text-rose-400 border border-slate-700 hover:border-rose-500/40 transition-all cursor-pointer shadow-sm active:scale-95"
+              title="Close (Esc)"
+              aria-label="Close report modal"
             >
               <X className="w-5 h-5" />
             </button>
