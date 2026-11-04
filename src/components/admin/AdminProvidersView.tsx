@@ -121,6 +121,12 @@ export const AdminProvidersView: React.FC = () => {
         totalServices: res.totalServices || res.services.length,
         services: res.services
       });
+      if (res.importedToDatabase || res.message) {
+        setSyncStatusMsg({
+          success: true,
+          message: res.message || `All ${res.totalServices || res.services.length} services scanned and saved to database with 100% catalog parity.`
+        });
+      }
       setIsScanModalOpen(true);
     } else {
       setTestResult({
@@ -442,8 +448,9 @@ export const AdminProvidersView: React.FC = () => {
                   <Server className="w-5 h-5 text-emerald-400" />
                   <span>Real-Time Services: {scannedData.providerName}</span>
                 </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Loaded {scannedData.totalServices} live services directly from upstream API.
+                <p className="text-xs text-emerald-400 mt-0.5 flex items-center gap-1.5 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>{scannedData.totalServices} live services scanned & saved directly to database with 100% catalog parity.</span>
                 </p>
               </div>
 

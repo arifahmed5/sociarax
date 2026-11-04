@@ -98,7 +98,7 @@ interface SociaraxContextType {
   deleteAdminProvider: (id: number) => Promise<{ success: boolean; message?: string; error?: string }>;
   toggleAdminProviderStatus: (id: number) => Promise<{ success: boolean; message?: string; status?: string; error?: string }>;
   testAdminProvider: (id: number, customKey?: string, customUrl?: string, customAdapter?: string) => Promise<{ success: boolean; message?: string; balance?: number; rawBalanceString?: string; error?: string }>;
-  scanProviderServices: (id: number) => Promise<{ success: boolean; totalServices?: number; services?: any[]; error?: string }>;
+  scanProviderServices: (id: number) => Promise<{ success: boolean; totalServices?: number; services?: any[]; message?: string; importedToDatabase?: boolean; stats?: any; error?: string }>;
 
   // Users
   adminUsers: ManagedUser[];
@@ -879,7 +879,14 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (data && data.success) {
-        return { success: true, totalServices: data.totalServices, services: data.services };
+        return {
+          success: true,
+          totalServices: data.totalServices,
+          services: data.services,
+          message: data.message,
+          importedToDatabase: data.importedToDatabase,
+          stats: data.stats
+        };
       }
       return { success: false, error: data?.error || 'Failed to scan services' };
     } catch (err: any) {

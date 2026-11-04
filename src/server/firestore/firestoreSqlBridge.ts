@@ -316,16 +316,62 @@ export async function syncFromCloudFirestore(): Promise<void> {
   }
 }
 
-// Background sync daemon: sync right away after server boot and every 30s
+// Automatic 30-day order retention and lifetime count preservation
+export function archiveOrdersOlderThan(days: number = 30): { archivedCount: number; remainingCount: number } {
+  initStore();
+  const cutoffTime = Date.now() - (days * 24 * 60 * 60 * 1000);
+  const activeOrders: any[] = [];
+  let newlyArchived = 0;
+  const userArchivedMap: Record<number, number> = {};
+
+  for (const ord of store.orders) {
+    const createdTime = new Date(ord.created_at || ord.createdAt).getTime();
+    if (!isNaN(createdTime) && createdTime < cutoffTime) {
+      newlyArchived++;
+      const uId = Number(ord.user_id || ord.userId);
+      if (uId) {
+        userArchivedMap[uId] = (userArchivedMap[uId] || 0) + 1;
+      }
+    } else {
+      activeOrders.push(ord);
+    }
+  }
+
+  if (newlyArchived > 0) {
+    store.orders = activeOrders;
+    store._counters['archived_orders_count'] = (store._counters['archived_orders_count'] || 0) + newlyArchived;
+
+    // Preserved lifetime order count on user objects
+    for (const [userIdStr, count] of Object.entries(userArchivedMap)) {
+      const uId = Number(userIdStr);
+      const user = store.users.find(u => Number(u.id) === uId);
+      if (user) {
+        user.archived_orders_count = (user.archived_orders_count || 0) + count;
+      }
+    }
+
+    saveSnapshotToDiskImmediate();
+    console.log(`[ORDER RETENTION] Archived ${newlyArchived} orders older than ${days} days. Active detailed orders remaining: ${activeOrders.length}.`);
+  }
+
+  return {
+    archivedCount: newlyArchived,
+    remainingCount: store.orders.length
+  };
+}
+
+// Gentle single sync on initial boot (never poll every 30s to avoid Firestore RESOURCE_EXHAUSTED quota burn)
 const initialSyncTimer = setTimeout(() => {
+  archiveOrdersOlderThan(30);
   syncFromCloudFirestore().catch(() => {});
 }, 1500);
 if (initialSyncTimer.unref) initialSyncTimer.unref();
 
-const periodicSyncInterval = setInterval(() => {
-  syncFromCloudFirestore().catch(() => {});
-}, 30000);
-if (periodicSyncInterval.unref) periodicSyncInterval.unref();
+// Run order retention check once every 24 hours (zero pressure on quota)
+const dailyRetentionInterval = setInterval(() => {
+  archiveOrdersOlderThan(30);
+}, 24 * 60 * 60 * 1000);
+if (dailyRetentionInterval.unref) dailyRetentionInterval.unref();
 
 export { syncDocToFirestore, deleteDocFromFirestore, allocateId };
 

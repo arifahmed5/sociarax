@@ -206,7 +206,9 @@ export function isFirestoreCircuitBreakerTripped(): boolean {
  * Automatically falls over to Neon if Firestore circuit breaker is tripped.
  */
 export function getActiveDataBackend(): DataBackendType {
-  // Primary and exclusive database authority is 100% Firebase Firestore
+  if (process.env.DATABASE_URL && process.env.DATABASE_URL.length > 10 && !isNeonDeleted() && !isNeonPaused() && !isNeonQuotaExceeded()) {
+    return 'neon';
+  }
   return 'firestore';
 }
 

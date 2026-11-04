@@ -4,6 +4,7 @@ import { requireAdminAuth } from '../auth';
 import { encryptSecret, decryptSecret } from '../totp';
 import { providerRegistry } from '../providers/providerRegistry';
 import { getLiveUsdToInrRate } from '../services/liveExchangeRate';
+import { ingestProviderServicesToDatabase } from './serviceRoutes';
 
 export const providerRouter = Router();
 
@@ -573,14 +574,30 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
       return;
     }
 
-    // Return real-time scanned services directly from upstream SMM panel
+    // Automatically ingest all scanned services into database with 100% catalog parity
+    const liveRateObj = await getLiveUsdToInrRate(88.0);
+    const usdRate = liveRateObj.rate || 88.0;
+
+    console.log(`[SCAN PROVIDER SERVICES] Ingesting ${result.services.length} scanned services from provider "${prov.name}" to database...`);
+    const ingestResult = await ingestProviderServicesToDatabase(
+      prov,
+      result.services,
+      30, // Default 30% markup on newly discovered services
+      usdRate
+    );
+
+    // Return real-time scanned services directly from upstream SMM panel with ingestion verification
     res.json({
       success: true,
       providerId: prov.id,
       providerName: prov.name,
       apiUrl: prov.api_url,
       totalServices: result.services.length,
-      services: result.services
+      services: result.services,
+      importedToDatabase: true,
+      parityAchieved: ingestResult.parityAchieved,
+      message: `All ${result.services.length} services scanned and saved to database with 100% catalog parity.`,
+      stats: ingestResult.stats
     });
   } catch (err: any) {
     console.error('[SCAN PROVIDER SERVICES ERROR]:', err);

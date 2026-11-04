@@ -34,8 +34,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({ onNavigate, onOpen
     loadUserOrders();
   }, [loadUserOrders]);
 
-  // Real-time metrics calculated from user's live order data
-  const totalOrders = userOrders.length;
+  // Real-time metrics calculated from user's live order data (includes preserved lifetime orders count)
+  const totalOrders = userOrders.length + ((user as any)?.archivedOrdersCount || (user as any)?.archived_orders_count || 0);
   const pendingOrders = userOrders.filter(o => o.status === 'pending' || o.status === 'processing' || o.status === 'in_progress').length;
   const completedOrders = userOrders.filter(o => o.status === 'completed').length;
   const recentOrders = userOrders.slice(0, 5);

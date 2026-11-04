@@ -127,7 +127,7 @@ export async function requireUserAuth(req: Request, res: Response, next: NextFun
 
   try {
     const result = await db.query(
-      'SELECT id, username, email, phone, role, wallet_balance, status, created_at FROM users WHERE id = $1',
+      'SELECT id, username, email, phone, role, wallet_balance, status, created_at, COALESCE(archived_orders_count, 0) as archived_orders_count FROM users WHERE id = $1',
       [payload.userId]
     );
 
@@ -144,6 +144,7 @@ export async function requireUserAuth(req: Request, res: Response, next: NextFun
       phone: row.phone || null,
       role: (row.role === 'admin' || row.email?.toLowerCase() === 'arifahmed87204@gmail.com' || row.username?.toLowerCase() === 'arifahmed56') ? 'admin' : row.role,
       walletBalance: parseFloat(row.wallet_balance) || 0,
+      archivedOrdersCount: Number(row.archived_orders_count || 0),
       status: row.status,
       created_at: row.created_at,
       isNewRegistration: Boolean(payload.isNewRegistration)

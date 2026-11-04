@@ -10,7 +10,7 @@ import {
   testDatabaseConnection,
   getCustomDbLabel
 } from '../db';
-import { getDataStore } from '../firestore/firestoreSqlBridge';
+import { getDataStore, archiveOrdersOlderThan } from '../firestore/firestoreSqlBridge';
 import { getFirestoreInstance } from '../firebaseAdmin';
 
 export const databaseRouter = Router();
@@ -257,5 +257,23 @@ databaseRouter.get('/backup', requireAdminAuth, async (req: Request, res: Respon
     res.send(JSON.stringify(backupData, null, 2));
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'Failed to export backup' });
+  }
+});
+
+/**
+ * POST /api/admin/database/archive-orders
+ * Prune order records older than 30 days while preserving lifetime order counts
+ */
+databaseRouter.post('/archive-orders', requireAdminAuth, async (req: Request, res: Response): Promise<void> => {
+  try {
+    const days = Number(req.body?.days) || 30;
+    const result = archiveOrdersOlderThan(days);
+    res.json({
+      success: true,
+      message: `Order retention complete: ${result.archivedCount} orders older than ${days} days archived. ${result.remainingCount} active orders retained in full detail. Lifetime counts preserved.`,
+      ...result
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to archive orders' });
   }
 });
