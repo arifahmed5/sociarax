@@ -2,9 +2,26 @@ import { Router, Request, Response } from 'express';
 import { getDbPool, getActiveDataBackend } from '../db';
 import { requireAdminAuth } from '../auth';
 import { providerRegistry } from '../providers/providerRegistry';
-import { getDataStore, syncDocToFirestore, allocateId, saveSnapshotToDisk, saveSnapshotToDiskImmediate } from '../firestore/firestoreSqlBridge';
+import { getDataStore, syncDocToFirestore, allocateId, saveSnapshotToDisk, saveSnapshotToDiskImmediate, logMemoryUsage } from '../firestore/firestoreSqlBridge';
 
 export const serviceRouter = Router();
+
+// Global Synchronization Mutex: guarantees at most ONE catalog sync/scan executes across entire server
+let isCatalogSyncInProgress = false;
+
+export function isSyncInProgress(): boolean {
+  return isCatalogSyncInProgress;
+}
+
+export function tryAcquireSyncLock(): boolean {
+  if (isCatalogSyncInProgress) return false;
+  isCatalogSyncInProgress = true;
+  return true;
+}
+
+export function releaseSyncLock(): void {
+  isCatalogSyncInProgress = false;
+}
 
 // In-memory cache for default public services catalog (30s TTL)
 let cachedPublicServicesPayload: any = null;
@@ -505,6 +522,15 @@ serviceRouter.post(['/admin/sync', '/sync'], requireAdminAuth, async (req: Reque
     return;
   }
 
+  if (!tryAcquireSyncLock()) {
+    res.status(429).json({
+      success: false,
+      busy: true,
+      error: 'A service catalog synchronization is already running. Please wait a moment.'
+    });
+    return;
+  }
+
   const { providerId, defaultMarkupPct = 35, usdToInrRate } = req.body;
 
   try {
@@ -555,6 +581,8 @@ serviceRouter.post(['/admin/sync', '/sync'], requireAdminAuth, async (req: Reque
   } catch (err: any) {
     console.error('[SERVICE SYNC ERROR]:', err);
     res.status(500).json({ success: false, error: `Sync failed: ${err.message}` });
+  } finally {
+    releaseSyncLock();
   }
 });
 
@@ -569,6 +597,7 @@ export async function ingestProviderServicesToDatabase(
   defaultMarkupPct: number = 30,
   usdRate: number = 88.0
 ) {
+  const memBefore = logMemoryUsage(`SYNC_START_${providerInfo.name || 'PROVIDER'}`);
   const markupPct = Math.max(0, parseFloat(String(defaultMarkupPct)) || 30);
   const skippedItems: { serviceId?: string; name?: string; reason: string }[] = [];
   const validProviderMap = new Map<string, any>();
@@ -603,7 +632,22 @@ export async function ingestProviderServicesToDatabase(
     let deactivatedCount = 0;
     let unchangedCount = 0;
 
-    // 1. Process all valid provider services in memory
+    // Pre-index existing services and categories in O(N) once to achieve O(1) constant time lookups
+    const existingServiceMap = new Map<string, any>();
+    for (const s of store.services) {
+      if (s.provider_service_id) {
+        existingServiceMap.set(String(s.provider_service_id).trim(), s);
+      }
+    }
+
+    const existingCategorySet = new Set<string>();
+    for (const c of store.service_categories) {
+      if (c.name) {
+        existingCategorySet.add(c.name.toLowerCase().trim());
+      }
+    }
+
+    // 1. Process all valid provider services in memory in O(1) per service
     for (const [provServiceId, item] of validProviderMap.entries()) {
       const provRateUsd = parseFloat(String(item.rate)) || 0;
       const provRateInr = Number((provRateUsd * usdRate).toFixed(4));
@@ -638,7 +682,7 @@ export async function ingestProviderServicesToDatabase(
       const cancel = Boolean(item.cancel);
       const targetStatus = isUpstreamActive ? 'active' : 'inactive';
 
-      const existing = store.services.find(s => (s.provider_id == providerInfo.id || !s.provider_id) && String(s.provider_service_id).trim() === provServiceId);
+      const existing = existingServiceMap.get(provServiceId);
 
       if (existing) {
         const wasInactive = existing.status === 'inactive';
@@ -710,11 +754,13 @@ export async function ingestProviderServicesToDatabase(
           updated_at: new Date().toISOString()
         };
         store.services.push(newDoc);
+        existingServiceMap.set(provServiceId, newDoc);
         addedCount++;
       }
 
       // Ensure category is in store
-      if (!store.service_categories.some(c => c.name.toLowerCase() === categoryName.toLowerCase())) {
+      const normCat = categoryName.toLowerCase().trim();
+      if (!existingCategorySet.has(normCat)) {
         const catId = allocateId('service_categories');
         const newCat = {
           id: catId,
@@ -726,8 +772,12 @@ export async function ingestProviderServicesToDatabase(
           updated_at: new Date().toISOString()
         };
         store.service_categories.push(newCat);
+        existingCategorySet.add(normCat);
       }
     }
+
+    existingServiceMap.clear();
+    existingCategorySet.clear();
 
     // 2. Mark discontinued services inactive (never delete so user order history is 100% preserved)
     for (const s of store.services) {
@@ -773,12 +823,19 @@ export async function ingestProviderServicesToDatabase(
     const localIdSet = new Set<string>(localProviderServices.map(s => String(s.provider_service_id).trim()));
     const missingProviderIds = Array.from(providerIdSet).filter(id => !localIdSet.has(id));
 
+    // Release large temporary map references immediately to assist V8 garbage collection
+    validProviderMap.clear();
+    providerIdSet.clear();
+    localOccurrences.clear();
+    localIdSet.clear();
+
     const parityAchieved = missingProviderIds.length === 0 && duplicateProviderIds.length === 0;
     const responseMessage = parityAchieved
       ? `Sync successful: 100% provider catalog parity achieved. All ${totalValidProviderCount} provider services verified in database.`
       : `Sync incomplete/failed: Parity mismatch. Missing ${missingProviderIds.length} provider IDs in database.`;
 
-    console.log(`[SERVICE SYNC VERIFICATION]: ${responseMessage} (Added: ${addedCount}, Updated: ${updatedCount}, Reactivated: ${reactivatedCount}, Deactivated: ${deactivatedCount}, Unchanged: ${unchangedCount}, Active: ${finalActiveCount}, Inactive: ${finalInactiveCount})`);
+    const memAfter = logMemoryUsage(`SYNC_END_${providerInfo.name || 'PROVIDER'}`);
+    console.log(`[SERVICE SYNC VERIFICATION]: ${responseMessage} (HeapUsed: ${memBefore.heapUsedMb}MB -> ${memAfter.heapUsedMb}MB [Δ ${memAfter.heapUsedMb - memBefore.heapUsedMb}MB], RSS: ${memBefore.rssMb}MB -> ${memAfter.rssMb}MB)`);
 
     return {
       success: parityAchieved,

@@ -5,6 +5,7 @@ import { providerRegistry } from '../providers/providerRegistry';
 import { isCustomCommentsService } from '../../types';
 import { orderSubmissionLimiter, orderConcurrencyLimiter } from '../security/rateLimiter';
 import { executeOrderAutoRefund } from '../backgroundSync';
+import { getFirestoreHealth } from '../firestore/firestoreSqlBridge';
 
 export const orderRouter = Router();
 
@@ -49,6 +50,15 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
     return;
   }
 
+  const health = getFirestoreHealth();
+  if (health.status === 'degraded') {
+    res.status(503).json({
+      success: false,
+      error: 'Order processing is temporarily paused for database maintenance. Please try again shortly.'
+    });
+    return;
+  }
+
   const db = getDbPool();
   if (!db) {
     res.status(503).json({ success: false, error: 'Database service unavailable' });
@@ -58,6 +68,25 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+
+    // 0. Idempotency Check: Prevent duplicate order placement and double deductions on retries
+    if (idempotencyKey && typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0) {
+      const cleanIdemKey = idempotencyKey.trim();
+      const existingOrderRes = await client.query(
+        `SELECT id, service_name, link, quantity, charge, status, created_at FROM orders WHERE user_id = $1 AND idempotency_key = $2 LIMIT 1`,
+        [user.id, cleanIdemKey]
+      );
+      if (existingOrderRes.rowCount && existingOrderRes.rowCount > 0) {
+        await client.query('COMMIT');
+        res.status(200).json({
+          success: true,
+          message: 'Order already received and processed.',
+          order: existingOrderRes.rows[0],
+          idempotentReplay: true
+        });
+        return;
+      }
+    }
 
     // 1. Fetch Service Details and lock row
     const serviceRes = await client.query(`

@@ -4,7 +4,7 @@ import { requireAdminAuth } from '../auth';
 import { encryptSecret, decryptSecret } from '../totp';
 import { providerRegistry } from '../providers/providerRegistry';
 import { getLiveUsdToInrRate } from '../services/liveExchangeRate';
-import { ingestProviderServicesToDatabase } from './serviceRoutes';
+import { tryAcquireSyncLock, releaseSyncLock, ingestProviderServicesToDatabase } from './serviceRoutes';
 
 export const providerRouter = Router();
 
@@ -529,8 +529,19 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
     return;
   }
 
+  // Prevent overlapping sync/scan executions that exhaust V8 heap memory
+  if (!tryAcquireSyncLock()) {
+    res.status(429).json({ 
+      success: false, 
+      busy: true,
+      error: 'A service synchronization or catalog scan is already in progress. Please wait for the current job to finish.' 
+    });
+    return;
+  }
+
   const db = getDbPool();
   if (!db) {
+    releaseSyncLock();
     res.status(503).json({ success: false, error: 'Database service unavailable' });
     return;
   }
@@ -586,14 +597,26 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
       usdRate
     );
 
-    // Return real-time scanned services directly from upstream SMM panel with ingestion verification
+    // Return projected lightweight services to avoid serializing redundant megabytes over HTTP
+    const projectedServices = result.services.map((s: any) => ({
+      service: s.service || s.id,
+      name: s.name,
+      category: s.category || 'General',
+      rate: s.rate,
+      min: s.min,
+      max: s.max,
+      type: s.type,
+      refill: s.refill,
+      cancel: s.cancel
+    }));
+
     res.json({
       success: true,
       providerId: prov.id,
       providerName: prov.name,
       apiUrl: prov.api_url,
       totalServices: result.services.length,
-      services: result.services,
+      services: projectedServices,
       importedToDatabase: true,
       parityAchieved: ingestResult.parityAchieved,
       message: `All ${result.services.length} services scanned and saved to database with 100% catalog parity.`,
@@ -602,6 +625,8 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
   } catch (err: any) {
     console.error('[SCAN PROVIDER SERVICES ERROR]:', err);
     res.status(500).json({ success: false, error: `Scan failed: ${err.message}` });
+  } finally {
+    releaseSyncLock();
   }
 });
 

@@ -6,6 +6,7 @@ import {
   walletConcurrencyLimiter, 
   walletSensitiveLimiter 
 } from '../security/rateLimiter';
+import { getFirestoreHealth } from '../firestore/firestoreSqlBridge';
 
 export const walletRouter = Router();
 
@@ -143,6 +144,15 @@ walletRouter.post('/deposit', requireUserAuth, paymentSubmissionLimiter, walletC
 
   if (cleanUtr.length < 5 || cleanUtr.length > 50) {
     res.status(400).json({ success: false, error: 'Please enter a valid 12-digit UPI UTR or Transaction reference number.' });
+    return;
+  }
+
+  const health = getFirestoreHealth();
+  if (health.status === 'degraded') {
+    res.status(503).json({
+      success: false,
+      error: 'Deposit processing is temporarily paused for database maintenance. Please try again shortly.'
+    });
     return;
   }
 
@@ -351,6 +361,15 @@ walletRouter.post(['/admin/:id/approve', '/:id/approve'], requireAdminAuth, wall
 
   if (isNaN(paymentId)) {
     res.status(400).json({ success: false, error: 'Invalid payment ID' });
+    return;
+  }
+
+  const health = getFirestoreHealth();
+  if (health.status === 'degraded') {
+    res.status(503).json({
+      success: false,
+      error: 'Payment approval is temporarily paused for database maintenance. Please try again shortly.'
+    });
     return;
   }
 

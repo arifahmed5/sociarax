@@ -11,10 +11,9 @@
 
 import { getDbPool } from './db';
 import { providerRegistry } from './providers/providerRegistry';
-import { getDataStore, syncDocToFirestore, allocateId, saveSnapshotToDisk, saveSnapshotToDiskImmediate } from './firestore/firestoreSqlBridge';
-import { invalidatePublicServicesCache } from './routes/serviceRoutes';
+import { getDataStore, saveSnapshotToDisk, saveSnapshotToDiskImmediate } from './firestore/firestoreSqlBridge';
+import { tryAcquireSyncLock, releaseSyncLock, ingestProviderServicesToDatabase } from './routes/serviceRoutes';
 
-let isSyncRunning = false;
 let isRefundWatchdogRunning = false;
 
 /**
@@ -86,8 +85,10 @@ export async function executeOrderAutoRefund(
  * Auto-detect and deactivate discontinued provider services and import newly added ones
  */
 export async function triggerProviderAutoSync(): Promise<{ success: boolean; active?: number; deactivated?: number; added?: number; error?: string }> {
-  if (isSyncRunning) return { success: false, error: 'Sync already in progress' };
-  isSyncRunning = true;
+  if (!tryAcquireSyncLock()) {
+    console.log('[AUTO-PROVIDER-SYNC] Another synchronization job is already running. Skipping overlapping execution.');
+    return { success: false, error: 'Sync already in progress' };
+  }
 
   try {
     const prov = await providerRegistry.getActiveProvider(1);
@@ -102,113 +103,23 @@ export async function triggerProviderAutoSync(): Promise<{ success: boolean; act
     }
 
     const store = getDataStore();
-    const liveMap = new Map<string, any>();
-    for (const s of srvRes.services) {
-      if (s && (s.service || s.service === 0)) {
-        liveMap.set(String(s.service).trim(), s);
-      }
-    }
-
-    // USD to INR rate
     const usdSetting = store.system_settings.find(s => s.key === 'usd_to_inr_rate');
     const usdRate = parseFloat(usdSetting?.value) || 88.0;
 
-    let activeCount = 0;
-    let deactivatedCount = 0;
-    let addedCount = 0;
-    const existingIds = new Set<string>();
+    const ingestResult = await ingestProviderServicesToDatabase(prov, srvRes.services, 35, usdRate);
+    console.log(`[AUTO-PROVIDER-SYNC COMPLETED] ${ingestResult.stats.activeCount} active services verified (+${ingestResult.stats.added} imported). ${ingestResult.stats.deactivated} discontinued/closed services marked inactive.`);
 
-    for (const s of store.services) {
-      const pId = String(s.provider_service_id || '').trim();
-      if (pId) {
-        existingIds.add(pId);
-      }
-      if (pId && liveMap.has(pId)) {
-        const liveItem = liveMap.get(pId);
-        s.status = 'active';
-        const provRateUsd = parseFloat(String(liveItem.rate)) || 0;
-        const provRateInr = Number((provRateUsd * usdRate).toFixed(4));
-        const markup = parseFloat(s.markup_percentage) || 35;
-        const sellingPrice = provRateInr > 0 ? Number((provRateInr * (1 + markup / 100)).toFixed(4)) : parseFloat(s.rate_per_1000) || 10;
-        
-        s.provider_rate = provRateInr;
-        s.provider_rate_usd = provRateUsd;
-        s.rate_per_1000 = sellingPrice;
-        s.min_quantity = parseInt(String(liveItem.min), 10) || s.min_quantity;
-        s.max_quantity = parseInt(String(liveItem.max), 10) || s.max_quantity;
-        s.refill_available = Boolean(liveItem.refill);
-        s.cancel_available = Boolean(liveItem.cancel);
-        s.updated_at = new Date().toISOString();
-        syncDocToFirestore('services', String(s.id), s);
-        activeCount++;
-      } else if (pId && !liveMap.has(pId)) {
-        if (s.status !== 'inactive') {
-          s.status = 'inactive';
-          s.updated_at = new Date().toISOString();
-          syncDocToFirestore('services', String(s.id), s);
-          deactivatedCount++;
-        }
-      }
-    }
-
-    // Import newly added services from liveMap
-    for (const [pId, liveItem] of liveMap.entries()) {
-      if (!existingIds.has(pId)) {
-        const provRateUsd = parseFloat(String(liveItem.rate)) || 0;
-        const provRateInr = Number((provRateUsd * usdRate).toFixed(4));
-        const sellingPrice = provRateInr > 0 ? Number((provRateInr * 1.35).toFixed(4)) : 10;
-        const categoryName = liveItem.category || 'General Services';
-        const lowerName = `${liveItem.name} ${categoryName}`.toLowerCase();
-        let platform = 'other';
-        if (lowerName.includes('instagram') || lowerName.includes('ig ') || lowerName.includes('insta')) platform = 'instagram';
-        else if (lowerName.includes('youtube') || lowerName.includes('yt ')) platform = 'youtube';
-        else if (lowerName.includes('facebook') || lowerName.includes('fb ')) platform = 'facebook';
-        else if (lowerName.includes('telegram') || lowerName.includes('tg ')) platform = 'telegram';
-        else if (lowerName.includes('tiktok')) platform = 'tiktok';
-        else if (lowerName.includes('twitter') || lowerName.includes(' x ')) platform = 'twitter';
-        else if (lowerName.includes('snapchat')) platform = 'snapchat';
-        else if (lowerName.includes('spotify')) platform = 'spotify';
-
-        const nextId = allocateId('services');
-        const newDoc = {
-          id: nextId,
-          name: liveItem.name || '',
-          category_name: categoryName,
-          platform,
-          description: liveItem.description || '',
-          type: liveItem.type || 'Default',
-          min_quantity: parseInt(String(liveItem.min), 10) || 10,
-          max_quantity: parseInt(String(liveItem.max), 10) || 100000,
-          provider_rate: provRateInr,
-          provider_rate_usd: provRateUsd,
-          rate_per_1000: sellingPrice,
-          markup_percentage: 35,
-          refill_available: Boolean(liveItem.refill),
-          cancel_available: Boolean(liveItem.cancel),
-          average_time: 'Instant - 1 Hour',
-          status: 'active',
-          provider_id: prov.id,
-          provider_service_id: pId,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString()
-        };
-        store.services.push(newDoc);
-        syncDocToFirestore('services', String(nextId), newDoc);
-        addedCount++;
-        activeCount++;
-      }
-    }
-
-    saveSnapshotToDiskImmediate();
-    invalidatePublicServicesCache();
-    console.log(`[AUTO-PROVIDER-SYNC COMPLETED] ${activeCount} active services verified (+${addedCount} imported). ${deactivatedCount} discontinued/closed services marked inactive.`);
-
-    return { success: true, active: activeCount, deactivated: deactivatedCount, added: addedCount };
+    return { 
+      success: true, 
+      active: ingestResult.stats.activeCount, 
+      deactivated: ingestResult.stats.deactivated, 
+      added: ingestResult.stats.added 
+    };
   } catch (err: any) {
     console.warn('[AUTO-PROVIDER-SYNC NOTICE]:', err?.message || err);
     return { success: false, error: err?.message || 'Sync exception' };
   } finally {
-    isSyncRunning = false;
+    releaseSyncLock();
   }
 }
 
@@ -258,6 +169,13 @@ export async function triggerOrderRefundWatchdog(): Promise<number> {
  * Automatically pull new live users, orders, and payment deposits from production website
  */
 export async function syncFromLiveProductionWebsite(): Promise<void> {
+  // If running in production on Render, DO NOT call self over external network!
+  // Doing so causes a recursive self-poll loop that downloads the full database backup every 5 minutes.
+  const isRender = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.IS_RENDER || process.env.NODE_ENV === 'production');
+  if (isRender) {
+    return;
+  }
+
   try {
     const authPayload = JSON.stringify({ email: 'arifahmed87204@gmail.com', displayName: 'Arif Ahmed' });
     const tokenRes = await fetch('https://sociarax.onrender.com/api/auth/google', {
@@ -364,11 +282,14 @@ export async function syncFromLiveProductionWebsite(): Promise<void> {
 export function startBackgroundSyncDaemon() {
   console.log('[AUTONOMOUS DAEMON] SociaraX Provider Sync & Auto-Refund Guard loaded.');
 
-  // Initial runs: live production sync at 2s, watchdog at 5s, provider sync at 15s
-  const initProdSyncTimer = setTimeout(() => {
-    syncFromLiveProductionWebsite().catch(() => {});
-  }, 2000);
-  if (initProdSyncTimer.unref) initProdSyncTimer.unref();
+  // Run initial sync on boot only in local dev environment
+  const isRender = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.IS_RENDER || process.env.NODE_ENV === 'production');
+  if (!isRender) {
+    const initProdSyncTimer = setTimeout(() => {
+      syncFromLiveProductionWebsite().catch(() => {});
+    }, 2000);
+    if (initProdSyncTimer.unref) initProdSyncTimer.unref();
+  }
 
   const initWatchdogTimer = setTimeout(() => {
     triggerOrderRefundWatchdog().catch(() => {});
@@ -379,12 +300,6 @@ export function startBackgroundSyncDaemon() {
     triggerProviderAutoSync().catch(() => {});
   }, 15000);
   if (initSyncTimer.unref) initSyncTimer.unref();
-
-  // Periodic Live Production Website Sync every 5 minutes
-  const prodSyncInterval = setInterval(() => {
-    syncFromLiveProductionWebsite().catch(() => {});
-  }, 5 * 60 * 1000);
-  if (prodSyncInterval.unref) prodSyncInterval.unref();
 
   // Periodic Refund Watchdog every 2 minutes
   const watchdogInterval = setInterval(() => {

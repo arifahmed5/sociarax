@@ -43,7 +43,7 @@ const SNAPSHOT_CANDIDATES = [
 ];
 const SNAPSHOT_PATH = SNAPSHOT_CANDIDATES.find(p => fs.existsSync(p)) || SNAPSHOT_CANDIDATES[0];
 
-// In-Memory Authority Store
+// In-Memory Authority Store covering all 17 collections
 interface DataStore {
   system_settings: any[];
   users: any[];
@@ -57,6 +57,20 @@ interface DataStore {
   support_tickets: any[];
   ticket_messages: any[];
   user_banners: any[];
+  referral_rewards: any[];
+  audit_logs: any[];
+  fraud_rejection_audits: any[];
+  notifications: any[];
+  password_resets: any[];
+  _pending_sync: Array<{
+    collection: string;
+    id: string;
+    data: any;
+    attempts: number;
+    lastAttempt: number;
+    critical?: boolean;
+    error?: string;
+  }>;
   _counters: Record<string, number>;
 }
 
@@ -73,11 +87,42 @@ const store: DataStore = {
   support_tickets: [],
   ticket_messages: [],
   user_banners: [],
+  referral_rewards: [],
+  audit_logs: [],
+  fraud_rejection_audits: [],
+  notifications: [],
+  password_resets: [],
+  _pending_sync: [],
   _counters: {}
 };
 
 let isInitialized = false;
 let saveDebounceTimer: any = null;
+
+// Firestore Health & Diagnostics State
+let firestoreHealthState: 'connected' | 'connecting' | 'degraded' = 'connecting';
+let lastSyncTimestamp: number | null = null;
+let firestoreErrorCount = 0;
+
+export function getFirestoreHealth() {
+  return {
+    status: firestoreHealthState,
+    lastSyncTimestamp,
+    pendingQueueLength: store._pending_sync ? store._pending_sync.length : 0,
+    errorCount: firestoreErrorCount,
+    initialized: isInitialized
+  };
+}
+
+export function logMemoryUsage(tag: string): { rssMb: number; heapUsedMb: number; heapTotalMb: number; externalMb: number } {
+  const m = process.memoryUsage();
+  const rssMb = Math.round(m.rss / 1048576);
+  const heapUsedMb = Math.round(m.heapUsed / 1048576);
+  const heapTotalMb = Math.round(m.heapTotal / 1048576);
+  const externalMb = Math.round(m.external / 1048576);
+  console.log(`[MEMORY DIAGNOSTIC] [${tag}] RSS: ${rssMb}MB | HeapUsed: ${heapUsedMb}MB | HeapTotal: ${heapTotalMb}MB | External: ${externalMb}MB`);
+  return { rssMb, heapUsedMb, heapTotalMb, externalMb };
+}
 
 export function saveSnapshotToDiskImmediate() {
   if (saveDebounceTimer) {
@@ -99,11 +144,18 @@ export function saveSnapshotToDiskImmediate() {
         payment_requests: store.payment_requests,
         support_tickets: store.support_tickets,
         ticket_messages: store.ticket_messages,
-        user_banners: store.user_banners
+        user_banners: store.user_banners,
+        referral_rewards: store.referral_rewards,
+        audit_logs: store.audit_logs,
+        fraud_rejection_audits: store.fraud_rejection_audits,
+        notifications: store.notifications,
+        password_resets: store.password_resets
       },
+      _pending_sync: store._pending_sync || [],
       _counters: store._counters
     };
-    const jsonStr = JSON.stringify(dump, null, 2);
+    // Compact JSON serialization eliminates tens of thousands of newline & whitespace allocations
+    const jsonStr = JSON.stringify(dump);
     fs.writeFileSync(SNAPSHOT_PATH, jsonStr, 'utf8');
     const srcPath = path.join(process.cwd(), 'src/server/firestore/live_data_snapshot.json');
     if (srcPath !== SNAPSHOT_PATH && fs.existsSync(path.dirname(srcPath))) {
@@ -137,10 +189,14 @@ function initStore() {
           (store as any)[t] = rows;
         }
       }
+      if (Array.isArray(raw._pending_sync)) {
+        store._pending_sync = raw._pending_sync;
+      }
       if (raw._counters) {
         store._counters = raw._counters;
       }
       console.log(`[DATA AUTHORITY] Loaded snapshot into memory (${store.users.length} users, ${store.services.length} services, ${store.orders.length} orders).`);
+      logMemoryUsage('POST_SNAPSHOT_BOOT');
     }
   } catch (err: any) {
     console.warn('[DATA AUTHORITY LOAD NOTICE]:', err.message);
@@ -158,7 +214,12 @@ function initStore() {
     'admin_security',
     'services',
     'service_categories',
-    'api_providers'
+    'api_providers',
+    'referral_rewards',
+    'audit_logs',
+    'fraud_rejection_audits',
+    'notifications',
+    'password_resets'
   ];
   for (const t of trackableTables) {
     if (!store._counters[t]) {
@@ -205,116 +266,269 @@ function allocateId(collectionName: string): number {
   return nextId;
 }
 
-async function syncDocToFirestore(collection: string, docId: string, data: any) {
-  try {
-    const db = getFirestoreInstance();
-    await db.collection(collection).doc(docId).set(data, { merge: true });
-  } catch (err: any) {
-    if (err?.message?.includes('RESOURCE_EXHAUSTED') || err?.message?.includes('Quota')) {
-      // Gracefully handled without crashing
-    } else {
-      console.warn(`[FIRESTORE SYNC NOTICE] ${collection}/${docId}:`, err?.message || err);
+function enqueuePendingSync(item: { collection: string; id: string; data: any; attempts: number; lastAttempt: number; critical?: boolean; error?: string }) {
+  if (!store._pending_sync) store._pending_sync = [];
+  const existingIdx = store._pending_sync.findIndex(p => p.collection === item.collection && p.id === item.id);
+  if (existingIdx >= 0) {
+    store._pending_sync[existingIdx] = { ...store._pending_sync[existingIdx], ...item };
+  } else {
+    if (store._pending_sync.length >= 500) {
+      // Discard oldest non-critical item first to keep high-priority mutations safe
+      const nonCritIdx = store._pending_sync.findIndex(p => !p.critical);
+      if (nonCritIdx >= 0) {
+        store._pending_sync.splice(nonCritIdx, 1);
+      } else {
+        store._pending_sync.shift();
+      }
     }
+    store._pending_sync.push(item);
   }
 }
 
-async function deleteDocFromFirestore(collection: string, docId: string) {
+let isFlushingQueue = false;
+export async function flushPendingFirestoreSync(): Promise<{ flushed: number; remaining: number }> {
+  if (isFlushingQueue || !store._pending_sync || store._pending_sync.length === 0) {
+    return { flushed: 0, remaining: store._pending_sync ? store._pending_sync.length : 0 };
+  }
+  isFlushingQueue = true;
+  let flushed = 0;
+  try {
+    const queue = [...store._pending_sync];
+    const db = getFirestoreInstance();
+    const remaining: typeof store._pending_sync = [];
+
+    for (const item of queue) {
+      try {
+        await Promise.race([
+          db.collection(item.collection).doc(item.id).set(item.data, { merge: true }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore flush timeout (5000ms)')), 5000))
+        ]);
+        flushed++;
+        firestoreHealthState = 'connected';
+        lastSyncTimestamp = Date.now();
+      } catch (err: any) {
+        item.attempts = (item.attempts || 0) + 1;
+        item.lastAttempt = Date.now();
+        item.error = err?.message || 'Sync failed';
+        remaining.push(item);
+      }
+    }
+    store._pending_sync = remaining;
+    if (flushed > 0) {
+      saveSnapshotToDisk();
+      console.log(`[FIRESTORE RESILIENCE] Flushed ${flushed} pending writes to Firestore. Remaining: ${remaining.length}`);
+    }
+  } catch (err: any) {
+    console.warn('[FIRESTORE QUEUE FLUSH NOTICE]:', err?.message);
+  } finally {
+    isFlushingQueue = false;
+  }
+  return { flushed, remaining: store._pending_sync ? store._pending_sync.length : 0 };
+}
+
+async function syncDocToFirestore(
+  collection: string, 
+  docId: string, 
+  data: any, 
+  options: { critical?: boolean } = {}
+): Promise<void> {
+  const isCritical = Boolean(options.critical);
+  const maxRetries = 3;
+  let attempt = 0;
+  let lastError: any = null;
+
+  while (attempt < maxRetries) {
+    attempt++;
+    try {
+      const db = getFirestoreInstance();
+      await Promise.race([
+        db.collection(collection).doc(docId).set(data, { merge: true }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`Firestore write timeout (5000ms) on ${collection}/${docId}`)), 5000))
+      ]);
+      firestoreHealthState = 'connected';
+      lastSyncTimestamp = Date.now();
+      return;
+    } catch (err: any) {
+      lastError = err;
+      firestoreErrorCount++;
+      const isQuota = err?.message?.includes('RESOURCE_EXHAUSTED') || err?.message?.includes('Quota');
+      if (isQuota) {
+        firestoreHealthState = 'degraded';
+      }
+      if (attempt < maxRetries) {
+        // Exponential backoff: 300ms, 900ms, 2700ms
+        await new Promise(r => setTimeout(r, Math.min(300 * Math.pow(3, attempt - 1), 3000)));
+      }
+    }
+  }
+
+  // All retries failed:
+  if (isCritical) {
+    firestoreHealthState = 'degraded';
+    console.error(`[CRITICAL FIRESTORE PERSISTENCE FAILURE] ${collection}/${docId}:`, lastError?.message || lastError);
+    // CRITICAL: Reject immediately. Do NOT enqueue failed critical financial mutations into background queue
+    // to prevent resurrecting abandoned or rolled-back transactions later.
+    throw new Error(`[CRITICAL_PERSISTENCE_FAILURE] Failed to persist critical record to ${collection}/${docId} after ${maxRetries} attempts: ${lastError?.message || 'Unknown Firestore error'}`);
+  } else {
+    // Non-critical mutations can be safely queued for background flush
+    enqueuePendingSync({
+      collection,
+      id: docId,
+      data,
+      attempts: attempt,
+      lastAttempt: Date.now(),
+      critical: false,
+      error: lastError?.message || 'Write failed'
+    });
+    saveSnapshotToDiskImmediate();
+    console.warn(`[FIRESTORE SYNC DEFERRED TO QUEUE] ${collection}/${docId}:`, lastError?.message || lastError);
+  }
+}
+
+async function deleteDocFromFirestore(collection: string, docId: string): Promise<void> {
   try {
     const db = getFirestoreInstance();
-    await db.collection(collection).doc(docId).delete();
+    await Promise.race([
+      db.collection(collection).doc(docId).delete(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`Firestore delete timeout (5000ms) on ${collection}/${docId}`)), 5000))
+    ]);
   } catch (err: any) {
     if (err?.message?.includes('RESOURCE_EXHAUSTED') || err?.message?.includes('Quota')) {
-      // Gracefully handled without crashing
+      firestoreHealthState = 'degraded';
     } else {
       console.warn(`[FIRESTORE DELETE NOTICE] ${collection}/${docId}:`, err?.message || err);
     }
   }
 }
 
+/**
+ * Hydrates ALL 17 collections from Cloud Firestore into in-memory store and updates disk snapshot.
+ * Cloud Firestore authoritative records cleanly overwrite snapshot records ({ ...existing, ...firestoreData }).
+ */
 export async function syncFromCloudFirestore(): Promise<void> {
   try {
     const db = getFirestoreInstance();
-    // 1. Sync users
-    const usersSnap = await db.collection('users').get();
-    if (!usersSnap.empty) {
-      const userMap = new Map<number, any>();
-      for (const u of store.users) {
-        userMap.set(Number(u.id), u);
-      }
-      usersSnap.forEach((doc) => {
-        const data = doc.data();
-        const numId = Number(data.id || doc.id);
-        if (numId) {
-          const existing = userMap.get(numId);
-          userMap.set(numId, { ...existing, ...data, id: numId });
+    const collectionsToSync = [
+      'system_settings',
+      'users',
+      'admin_security',
+      'api_providers',
+      'service_categories',
+      'services',
+      'orders',
+      'wallet_transactions',
+      'payment_requests',
+      'support_tickets',
+      'ticket_messages',
+      'user_banners',
+      'referral_rewards',
+      'audit_logs',
+      'fraud_rejection_audits',
+      'notifications',
+      'password_resets'
+    ];
+
+    for (const colName of collectionsToSync) {
+      try {
+        const isSettings = colName === 'system_settings';
+        const existingMap = new Map<string | number, any>();
+        const currentList = (store as any)[colName] || [];
+        for (const item of currentList) {
+          const key = isSettings ? String(item.key) : (isNaN(Number(item.id)) ? String(item.id) : Number(item.id));
+          existingMap.set(key, item);
         }
-      });
-      store.users = Array.from(userMap.values()).sort((a, b) => Number(a.id) - Number(b.id));
-      if (store._counters) {
-        const maxU = Math.max(...store.users.map(u => Number(u.id) || 0));
-        store._counters.users = Math.max(store._counters.users || 0, maxU);
+
+        const PAGE_SIZE = 1000;
+        let lastDoc: any = null;
+        let hasMore = true;
+        let totalDocs = 0;
+
+        while (hasMore) {
+          let query = db.collection(colName).limit(PAGE_SIZE);
+          if (lastDoc) {
+            query = query.startAfter(lastDoc);
+          }
+          const pageSnap = await query.get();
+          if (pageSnap.empty) {
+            hasMore = false;
+            break;
+          }
+
+          pageSnap.forEach((doc) => {
+            const data = doc.data();
+            if (isSettings) {
+              const key = String(data.key || doc.id);
+              const existing = existingMap.get(key);
+              existingMap.set(key, { ...existing, ...data, key });
+            } else {
+              const numId = Number(data.id || doc.id);
+              const key = !isNaN(numId) && numId > 0 ? numId : String(data.id || doc.id);
+              const existing = existingMap.get(key);
+              existingMap.set(key, { ...existing, ...data, id: key });
+            }
+          });
+
+          totalDocs += pageSnap.docs.length;
+          if (pageSnap.docs.length < PAGE_SIZE) {
+            hasMore = false;
+          } else {
+            lastDoc = pageSnap.docs[pageSnap.docs.length - 1];
+          }
+        }
+
+        if (totalDocs > 0) {
+          const mergedList = Array.from(existingMap.values());
+          if (['orders', 'wallet_transactions', 'payment_requests', 'support_tickets', 'ticket_messages', 'audit_logs', 'fraud_rejection_audits', 'notifications'].includes(colName)) {
+            mergedList.sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+          } else if (!isSettings) {
+            mergedList.sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+          }
+          (store as any)[colName] = mergedList;
+
+          if (!isSettings && store._counters) {
+            let maxId = 0;
+            for (const item of mergedList) {
+              const n = Number(item.id);
+              if (!isNaN(n) && n > maxId) maxId = n;
+            }
+            store._counters[colName] = Math.max(store._counters[colName] || 0, maxId);
+          }
+        }
+      } catch (colErr: any) {
+        console.warn(`[FIRESTORE HYDRATION NOTICE] Collection ${colName}:`, colErr?.message || colErr);
       }
     }
 
-    // 2. Sync payment requests
-    const paySnap = await db.collection('payment_requests').get();
-    if (!paySnap.empty) {
-      const payMap = new Map<number, any>();
-      for (const p of store.payment_requests) {
-        payMap.set(Number(p.id), p);
+    // Also sync _counters collection
+    try {
+      const counterSnap = await db.collection('_counters').get();
+      if (!counterSnap.empty) {
+        counterSnap.forEach(doc => {
+          const d = doc.data();
+          const val = Number(d.currentId || d.last_id || d.value);
+          if (!isNaN(val)) {
+            store._counters[doc.id] = Math.max(store._counters[doc.id] || 0, val);
+          }
+        });
       }
-      paySnap.forEach((doc) => {
-        const data = doc.data();
-        const numId = Number(data.id || doc.id);
-        if (numId) {
-          const existing = payMap.get(numId);
-          payMap.set(numId, { ...existing, ...data, id: numId });
-        }
-      });
-      store.payment_requests = Array.from(payMap.values()).sort((a, b) => Number(b.id) - Number(a.id));
-    }
+    } catch (_) {}
 
-    // 3. Sync orders
-    const orderSnap = await db.collection('orders').get();
-    if (!orderSnap.empty) {
-      const orderMap = new Map<number, any>();
-      for (const o of store.orders) {
-        orderMap.set(Number(o.id), o);
-      }
-      orderSnap.forEach((doc) => {
-        const data = doc.data();
-        const numId = Number(data.id || doc.id);
-        if (numId) {
-          const existing = orderMap.get(numId);
-          orderMap.set(numId, { ...existing, ...data, id: numId });
-        }
-      });
-      store.orders = Array.from(orderMap.values()).sort((a, b) => Number(b.id) - Number(a.id));
-    }
-
-    // 4. Sync api_providers
-    const provSnap = await db.collection('api_providers').get();
-    if (!provSnap.empty) {
-      const provMap = new Map<number, any>();
-      for (const p of store.api_providers) {
-        provMap.set(Number(p.id), p);
-      }
-      provSnap.forEach((doc) => {
-        const data = doc.data();
-        const numId = Number(data.id || doc.id);
-        if (numId) {
-          const existing = provMap.get(numId);
-          provMap.set(numId, { ...existing, ...data, id: numId });
-        }
-      });
-      store.api_providers = Array.from(provMap.values()).sort((a, b) => Number(a.id) - Number(b.id));
-    }
-
-    saveSnapshotToDisk();
+    firestoreHealthState = 'connected';
+    lastSyncTimestamp = Date.now();
+    saveSnapshotToDiskImmediate();
+    await flushPendingFirestoreSync();
+    console.log(`[FIRESTORE HYDRATION COMPLETE] 17 collections synced (${store.users.length} users, ${store.services.length} services, ${store.orders.length} orders).`);
   } catch (err: any) {
-    // Graceful handling of transient network delay
+    firestoreHealthState = 'degraded';
+    console.warn('[FIRESTORE HYDRATION DELAY]:', err?.message || err);
   }
 }
+
+// Background queue drain interval every 60 seconds
+const queueFlushInterval = setInterval(() => {
+  flushPendingFirestoreSync().catch(() => {});
+}, 60 * 1000);
+if (queueFlushInterval.unref) queueFlushInterval.unref();
 
 // Automatic 30-day order retention and lifetime count preservation
 export function archiveOrdersOlderThan(days: number = 30): { archivedCount: number; remainingCount: number } {
@@ -479,7 +693,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           existing = { key, value: val, updated_at: new Date().toISOString() };
           store.system_settings.push(existing);
         }
-        syncDocToFirestore('system_settings', key, existing);
+        await syncDocToFirestore('system_settings', key, existing);
         saveSnapshotToDisk();
         return { rows: [{ key, value: val }], rowCount: 1 };
       }
@@ -513,7 +727,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.admin_security.push(doc);
-      syncDocToFirestore('admin_security', String(nextId), doc);
+      await syncDocToFirestore('admin_security', String(nextId), doc, { critical: true });
       saveSnapshotToDisk();
       return { rows: [doc], rowCount: 1 };
     }
@@ -534,7 +748,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           targetAdmin.last_login_at = new Date().toISOString();
         }
         targetAdmin.updated_at = new Date().toISOString();
-        syncDocToFirestore('admin_security', String(targetAdmin.id), targetAdmin);
+        await syncDocToFirestore('admin_security', String(targetAdmin.id), targetAdmin, { critical: true });
         saveSnapshotToDisk();
         return { rows: [targetAdmin], rowCount: 1 };
       }
@@ -591,7 +805,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.api_providers.push(provDoc);
-      syncDocToFirestore('api_providers', String(nextId), provDoc);
+      await syncDocToFirestore('api_providers', String(nextId), provDoc, { critical: true });
       saveSnapshotToDisk();
       return { rows: [provDoc], rowCount: 1 };
     }
@@ -684,7 +898,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           }
         }
         prov.updated_at = new Date().toISOString();
-        syncDocToFirestore('api_providers', String(prov.id), prov);
+        await syncDocToFirestore('api_providers', String(prov.id), prov, { critical: true });
         saveSnapshotToDisk();
         return { rows: [prov], rowCount: 1 };
       }
@@ -695,7 +909,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       const idx = store.api_providers.findIndex(p => p.id === id);
       if (idx !== -1) {
         const [deleted] = store.api_providers.splice(idx, 1);
-        deleteDocFromFirestore('api_providers', String(id));
+        await deleteDocFromFirestore('api_providers', String(id));
         saveSnapshotToDisk();
         return { rows: [deleted], rowCount: 1 };
       }
@@ -858,6 +1072,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       }
       const user = store.users.find(u => u.id === id);
       if (user) {
+        const prevSnapshot = { ...user };
         if (lowerSql.includes('wallet_balance = wallet_balance - $1')) {
           const current = parseFloat(user.wallet_balance || '0');
           user.wallet_balance = (current - parseFloat(params[0])).toFixed(4);
@@ -881,7 +1096,12 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           user.suspension_reason = params[0];
         }
         user.updated_at = new Date().toISOString();
-        syncDocToFirestore('users', String(id), user);
+        try {
+          await syncDocToFirestore('users', String(id), user, { critical: true });
+        } catch (syncErr) {
+          Object.assign(user, prevSnapshot);
+          throw syncErr;
+        }
         saveSnapshotToDisk();
         return { rows: [user], rowCount: 1 };
       }
@@ -945,7 +1165,13 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.users.push(userDoc);
-      syncDocToFirestore('users', String(nextId), userDoc);
+      try {
+        await syncDocToFirestore('users', String(nextId), userDoc, { critical: true });
+      } catch (syncErr) {
+        const uIdx = store.users.indexOf(userDoc);
+        if (uIdx !== -1) store.users.splice(uIdx, 1);
+        throw syncErr;
+      }
       saveSnapshotToDisk();
       return { rows: [userDoc], rowCount: 1 };
     }
@@ -954,7 +1180,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       const idx = store.users.findIndex(u => u.id === id);
       if (idx !== -1) {
         const [deleted] = store.users.splice(idx, 1);
-        deleteDocFromFirestore('users', String(id));
+        await deleteDocFromFirestore('users', String(id));
         saveSnapshotToDisk();
         return { rows: [deleted], rowCount: 1 };
       }
@@ -979,7 +1205,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.service_categories.push(catDoc);
-      syncDocToFirestore('service_categories', String(nextId), catDoc);
+      await syncDocToFirestore('service_categories', String(nextId), catDoc);
       saveSnapshotToDisk();
       return { rows: [catDoc], rowCount: 1 };
     }
@@ -990,7 +1216,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         if (params[0]) cat.name = String(params[0]);
         if (params[1]) cat.status = String(params[1]);
         cat.updated_at = new Date().toISOString();
-        syncDocToFirestore('service_categories', String(id), cat);
+        await syncDocToFirestore('service_categories', String(id), cat);
         saveSnapshotToDisk();
         return { rows: [cat], rowCount: 1 };
       }
@@ -1001,7 +1227,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       const idx = store.service_categories.findIndex(c => c.id === id);
       if (idx !== -1) {
         const [deleted] = store.service_categories.splice(idx, 1);
-        deleteDocFromFirestore('service_categories', String(id));
+        await deleteDocFromFirestore('service_categories', String(id));
         saveSnapshotToDisk();
         return { rows: [deleted], rowCount: 1 };
       }
@@ -1059,13 +1285,14 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         }
       }
 
-      const providerMap = new Map(store.api_providers.map(p => [p.id, p.name]));
-      const mapped = list.map(s => ({
-        ...s,
-        provider_name: providerMap.get(s.provider_id) || 'Manual / None',
-        provider_rate_usd: s.provider_rate_usd !== undefined ? s.provider_rate_usd : 0
-      }));
-      return { rows: mapped, rowCount: mapped.length };
+      if (lowerSql.includes('provider_name') || lowerSql.includes('api_providers')) {
+        const providerMap = new Map(store.api_providers.map(p => [p.id, p.name]));
+        for (let i = 0; i < list.length; i++) {
+          const s = list[i];
+          (s as any).provider_name = providerMap.get(s.provider_id) || 'Manual / None';
+        }
+      }
+      return { rows: list, rowCount: list.length };
     }
 
     if (lowerSql.startsWith('insert into services')) {
@@ -1093,7 +1320,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.services.push(sDoc);
-      syncDocToFirestore('services', String(nextId), sDoc);
+      await syncDocToFirestore('services', String(nextId), sDoc);
       saveSnapshotToDisk();
       return { rows: [sDoc], rowCount: 1 };
     }
@@ -1107,7 +1334,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         if (s) {
           s.status = newStat;
           s.updated_at = new Date().toISOString();
-          syncDocToFirestore('services', String(sId), s);
+          await syncDocToFirestore('services', String(sId), s);
           saveSnapshotToDisk();
           return { rows: [s], rowCount: 1 };
         }
@@ -1134,7 +1361,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         if (params[13] !== null && params[13] !== undefined) s.average_time = String(params[13]);
         if (params[14] !== null && params[14] !== undefined) s.status = String(params[14]);
         s.updated_at = new Date().toISOString();
-        syncDocToFirestore('services', String(sId), s);
+        await syncDocToFirestore('services', String(sId), s);
         saveSnapshotToDisk();
         return { rows: [s], rowCount: 1 };
       }
@@ -1146,7 +1373,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       const idx = store.services.findIndex(s => s.id === sId);
       if (idx !== -1) {
         const [deleted] = store.services.splice(idx, 1);
-        deleteDocFromFirestore('services', String(sId));
+        await deleteDocFromFirestore('services', String(sId));
         saveSnapshotToDisk();
         return { rows: [deleted], rowCount: 1 };
       }
@@ -1259,6 +1486,17 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         }
       }
 
+      // Handle idempotency_key filter:
+      if (lowerSql.includes('idempotency_key = $')) {
+        const idemMatch = lowerSql.match(/idempotency_key\s*=\s*\$(\d+)/i);
+        if (idemMatch) {
+          const idemVal = String(params[parseInt(idemMatch[1], 10) - 1] || '').trim();
+          if (idemVal) {
+            list = list.filter(o => o.idempotency_key === idemVal);
+          }
+        }
+      }
+
       // Handle status filter:
       if (lowerSql.includes('status in (')) {
         list = list.filter(o => ['pending', 'processing', 'in_progress'].includes(String(o.status || '').toLowerCase()));
@@ -1342,7 +1580,13 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.orders.unshift(orderDoc);
-      syncDocToFirestore('orders', String(nextId), orderDoc);
+      try {
+        await syncDocToFirestore('orders', String(nextId), orderDoc, { critical: true });
+      } catch (syncErr) {
+        const oIdx = store.orders.indexOf(orderDoc);
+        if (oIdx !== -1) store.orders.splice(oIdx, 1);
+        throw syncErr;
+      }
       saveSnapshotToDisk();
       return { rows: [orderDoc], rowCount: 1 };
     }
@@ -1365,6 +1609,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
 
       const ord = store.orders.find(o => o.id === id);
       if (ord) {
+        const prevSnapshot = { ...ord };
         // 1. provider_order_id
         const pOrderIdMatch = lowerSql.match(/provider_order_id\s*=\s*\$(\d+)/i);
         if (pOrderIdMatch) {
@@ -1442,7 +1687,12 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         }
 
         ord.updated_at = new Date().toISOString();
-        syncDocToFirestore('orders', String(id), ord);
+        try {
+          await syncDocToFirestore('orders', String(id), ord, { critical: true });
+        } catch (syncErr) {
+          Object.assign(ord, prevSnapshot);
+          throw syncErr;
+        }
         saveSnapshotToDisk();
         return { rows: [ord], rowCount: 1 };
       }
@@ -1520,7 +1770,13 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         created_at: new Date().toISOString()
       };
       store.wallet_transactions.unshift(txDoc);
-      syncDocToFirestore('wallet_transactions', String(nextId), txDoc);
+      try {
+        await syncDocToFirestore('wallet_transactions', String(nextId), txDoc, { critical: true });
+      } catch (syncErr) {
+        const tIdx = store.wallet_transactions.indexOf(txDoc);
+        if (tIdx !== -1) store.wallet_transactions.splice(tIdx, 1);
+        throw syncErr;
+      }
       saveSnapshotToDisk();
       return { rows: [txDoc], rowCount: 1 };
     }
@@ -1630,7 +1886,13 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.payment_requests.unshift(payDoc);
-      syncDocToFirestore('payment_requests', String(nextId), payDoc);
+      try {
+        await syncDocToFirestore('payment_requests', String(nextId), payDoc, { critical: true });
+      } catch (syncErr) {
+        const pIdx = store.payment_requests.indexOf(payDoc);
+        if (pIdx !== -1) store.payment_requests.splice(pIdx, 1);
+        throw syncErr;
+      }
       saveSnapshotToDisk();
       return { rows: [payDoc], rowCount: 1 };
     }
@@ -1639,6 +1901,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       const id = Number(params[params.length - 1]);
       const pay = store.payment_requests.find(p => p.id === id);
       if (pay) {
+        const prevSnapshot = { ...pay };
         if (lowerSql.includes('approved')) {
           pay.status = 'approved';
           pay.approved_by_admin_id = params[0] ? Number(params[0]) : 1;
@@ -1649,7 +1912,12 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           pay.approved_by_admin_id = params[1] ? Number(params[1]) : 1;
         }
         pay.updated_at = new Date().toISOString();
-        syncDocToFirestore('payment_requests', String(id), pay);
+        try {
+          await syncDocToFirestore('payment_requests', String(id), pay, { critical: true });
+        } catch (syncErr) {
+          Object.assign(pay, prevSnapshot);
+          throw syncErr;
+        }
         saveSnapshotToDisk();
         return { rows: [pay], rowCount: 1 };
       }
@@ -1735,7 +2003,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         updated_at: new Date().toISOString()
       };
       store.support_tickets.unshift(ticketDoc);
-      syncDocToFirestore('support_tickets', String(nextId), ticketDoc);
+      await syncDocToFirestore('support_tickets', String(nextId), ticketDoc, { critical: true });
       saveSnapshotToDisk();
 
       const returnedDoc = {
@@ -1765,7 +2033,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           if (newStatus) t.status = newStatus;
           t.updated_at = new Date().toISOString();
           updatedCount++;
-          syncDocToFirestore('support_tickets', String(t.id), t);
+          await syncDocToFirestore('support_tickets', String(t.id), t, { critical: true });
         }
       }
       if (updatedCount > 0) saveSnapshotToDisk();
@@ -1841,7 +2109,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         created_at: new Date().toISOString()
       };
       store.ticket_messages.push(msgDoc);
-      syncDocToFirestore('ticket_messages', String(nextId), msgDoc);
+      await syncDocToFirestore('ticket_messages', String(nextId), msgDoc, { critical: true });
       saveSnapshotToDisk();
 
       const returnedDoc = {
@@ -1892,7 +2160,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           b.is_active = false;
           b.updated_at = new Date().toISOString();
           count++;
-          syncDocToFirestore('user_banners', String(b.id), b);
+          await syncDocToFirestore('user_banners', String(b.id), b);
         }
       }
       saveSnapshotToDisk();
@@ -1917,14 +2185,14 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         seconds_remaining: secondsRemaining
       };
       store.user_banners.push(bannerDoc);
-      syncDocToFirestore('user_banners', String(nextId), bannerDoc);
+      await syncDocToFirestore('user_banners', String(nextId), bannerDoc);
       saveSnapshotToDisk();
       return { rows: [bannerDoc], rowCount: 1 };
     }
     if (lowerSql.startsWith('delete from user_banners')) {
       const count = store.user_banners.length;
       for (const b of store.user_banners) {
-        deleteDocFromFirestore('user_banners', String(b.id));
+        await deleteDocFromFirestore('user_banners', String(b.id));
       }
       store.user_banners = [];
       saveSnapshotToDisk();
@@ -1932,8 +2200,191 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
     }
   }
 
-  // 13. Password Resets (Locked)
+  // 13. Referral Rewards
+  if (lowerSql.includes('referral_rewards')) {
+    if (lowerSql.startsWith('select')) {
+      if (lowerSql.includes('count(id) as awarded') || lowerSql.includes('count(*)')) {
+        const referrerId = Number(params[0] || 0);
+        const awarded = store.referral_rewards.filter(r => Number(r.referrer_id) === referrerId && r.status === 'awarded').length;
+        return { rows: [{ awarded, count: awarded }], rowCount: 1 };
+      }
+      if (lowerSql.includes('where referred_user_id = $1')) {
+        const referredId = Number(params[0] || 0);
+        const found = store.referral_rewards.filter(r => Number(r.referred_user_id) === referredId);
+        return { rows: found, rowCount: found.length };
+      }
+      const referrerId = Number(params[0] || 0);
+      const list = store.referral_rewards
+        .filter(r => !referrerId || Number(r.referrer_id) === referrerId)
+        .map(r => {
+          const u = store.users.find(usr => Number(usr.id) === Number(r.referred_user_id));
+          return {
+            ...r,
+            referred_username: u?.username || 'User',
+            referred_email: u?.email || 'user@sociarax.com'
+          };
+        })
+        .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+      return { rows: list, rowCount: list.length };
+    }
+    if (lowerSql.startsWith('insert into referral_rewards')) {
+      const nextId = allocateId('referral_rewards');
+      const rewardDoc = {
+        id: nextId,
+        referrer_id: Number(params[0]),
+        referred_user_id: Number(params[1]),
+        bonus_amount: String(params[2] || '0.0000'),
+        currency: String(params[3] || 'INR'),
+        status: String(params[4] || 'awarded'),
+        triggered_by: String(params[5] || 'registration'),
+        created_at: new Date().toISOString()
+      };
+      store.referral_rewards.unshift(rewardDoc);
+      await syncDocToFirestore('referral_rewards', String(nextId), rewardDoc, { critical: true });
+      saveSnapshotToDisk();
+      return { rows: [rewardDoc], rowCount: 1 };
+    }
+  }
+
+  // 14. Audit Logs
+  if (lowerSql.includes('audit_logs')) {
+    if (lowerSql.startsWith('select')) {
+      return { rows: [...store.audit_logs].slice(0, 100), rowCount: Math.min(store.audit_logs.length, 100) };
+    }
+    if (lowerSql.startsWith('insert into audit_logs')) {
+      const nextId = allocateId('audit_logs');
+      const logDoc = {
+        id: nextId,
+        actor_type: String(params[0] || 'admin'),
+        actor_id: params[1] !== undefined ? Number(params[1]) : null,
+        action: String(params[2] || ''),
+        target_type: String(params[3] || ''),
+        target_id: params[4] !== undefined ? String(params[4]) : null,
+        details: typeof params[5] === 'object' ? JSON.stringify(params[5]) : String(params[5] || ''),
+        ip_address: params[6] ? String(params[6]) : null,
+        created_at: new Date().toISOString()
+      };
+      store.audit_logs.unshift(logDoc);
+      await syncDocToFirestore('audit_logs', String(nextId), logDoc);
+      saveSnapshotToDisk();
+      return { rows: [logDoc], rowCount: 1 };
+    }
+  }
+
+  // 15. Fraud Rejection Audits
+  if (lowerSql.includes('fraud_rejection_audits')) {
+    if (lowerSql.startsWith('select')) {
+      return { rows: [...store.fraud_rejection_audits].slice(0, 100), rowCount: Math.min(store.fraud_rejection_audits.length, 100) };
+    }
+    if (lowerSql.startsWith('insert into fraud_rejection_audits')) {
+      const nextId = allocateId('fraud_rejection_audits');
+      const auditDoc = {
+        id: nextId,
+        user_id: Number(params[0]),
+        payment_id: Number(params[1]),
+        rejection_reason: String(params[2] || 'Fraud / Scam'),
+        admin_id: Number(params[3] || 1),
+        admin_email: String(params[4] || 'admin@sociarax.com'),
+        suspension_action: String(params[5] || 'account_suspended'),
+        details: String(params[6] || ''),
+        created_at: new Date().toISOString()
+      };
+      store.fraud_rejection_audits.unshift(auditDoc);
+      await syncDocToFirestore('fraud_rejection_audits', String(nextId), auditDoc, { critical: true });
+      saveSnapshotToDisk();
+      return { rows: [auditDoc], rowCount: 1 };
+    }
+  }
+
+  // 16. Notifications
+  if (lowerSql.includes('notifications')) {
+    if (lowerSql.startsWith('select')) {
+      const uId = Number(params[0] || 0);
+      const list = store.notifications.filter(n => !uId || Number(n.user_id) === uId).sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+      return { rows: list, rowCount: list.length };
+    }
+    if (lowerSql.startsWith('insert into notifications')) {
+      const nextId = allocateId('notifications');
+      const notifDoc = {
+        id: nextId,
+        user_id: Number(params[0]),
+        title: String(params[1] || ''),
+        message: String(params[2] || ''),
+        type: String(params[3] || 'info'),
+        is_read: false,
+        created_at: new Date().toISOString()
+      };
+      store.notifications.unshift(notifDoc);
+      await syncDocToFirestore('notifications', String(nextId), notifDoc);
+      saveSnapshotToDisk();
+      return { rows: [notifDoc], rowCount: 1 };
+    }
+    if (lowerSql.startsWith('update notifications')) {
+      const id = Number(params[params.length - 1]);
+      const notif = store.notifications.find(n => n.id === id);
+      if (notif) {
+        notif.is_read = true;
+        await syncDocToFirestore('notifications', String(id), notif);
+        saveSnapshotToDisk();
+        return { rows: [notif], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  }
+
+  // 17. Password Resets (Secure Verified OTPs)
   if (lowerSql.includes('password_resets')) {
+    if (lowerSql.startsWith('select')) {
+      if (lowerSql.includes('where token = $1') || lowerSql.includes('where token = $')) {
+        const token = String(params[0]);
+        const found = store.password_resets.find(p => p.token === token && !p.verified && new Date(p.expires_at).getTime() > Date.now());
+        return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+      }
+      if (lowerSql.includes('where identifier = $1') || lowerSql.includes('where user_id = $1')) {
+        const target = params[0];
+        const found = store.password_resets.filter(p => p.identifier === target || p.user_id === Number(target));
+        return { rows: found, rowCount: found.length };
+      }
+      return { rows: store.password_resets, rowCount: store.password_resets.length };
+    }
+    if (lowerSql.startsWith('insert into password_resets')) {
+      const nextId = allocateId('password_resets');
+      const resetDoc = {
+        id: nextId,
+        user_id: Number(params[0]),
+        identifier: String(params[1] || ''),
+        otp_code: String(params[2] || ''),
+        token: params[3] ? String(params[3]) : null,
+        channel: String(params[4] || 'email'),
+        destination: String(params[5] || ''),
+        expires_at: params[6] ? new Date(params[6]).toISOString() : new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        verified: false,
+        attempts: 0,
+        created_at: new Date().toISOString()
+      };
+      store.password_resets.unshift(resetDoc);
+      await syncDocToFirestore('password_resets', String(nextId), resetDoc);
+      saveSnapshotToDisk();
+      return { rows: [resetDoc], rowCount: 1 };
+    }
+    if (lowerSql.startsWith('update password_resets')) {
+      const id = Number(params[params.length - 1]);
+      const reset = store.password_resets.find(p => p.id === id);
+      if (reset) {
+        if (lowerSql.includes('verified = true')) reset.verified = true;
+        if (lowerSql.includes('attempts = attempts + 1')) reset.attempts = (reset.attempts || 0) + 1;
+        await syncDocToFirestore('password_resets', String(id), reset);
+        saveSnapshotToDisk();
+        return { rows: [reset], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+    if (lowerSql.startsWith('delete from password_resets')) {
+      const before = store.password_resets.length;
+      store.password_resets = store.password_resets.filter(p => !p.verified && new Date(p.expires_at).getTime() > Date.now());
+      saveSnapshotToDisk();
+      return { rows: [], rowCount: before - store.password_resets.length };
+    }
     return { rows: [], rowCount: 0 };
   }
 

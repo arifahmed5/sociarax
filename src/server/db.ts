@@ -5,9 +5,9 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import dotenv from 'dotenv';
 import { firestoreAdapter } from './firestore/firestoreAdapter';
-import { executeFirestoreQuery, setFirestoreFallbackHandler } from './firestore/firestoreSqlBridge';
+import { executeFirestoreQuery, setFirestoreFallbackHandler, getFirestoreHealth } from './firestore/firestoreSqlBridge';
 
-export { firestoreAdapter };
+export { firestoreAdapter, getFirestoreHealth };
 
 export type DataBackendType = 'neon' | 'firestore';
 
