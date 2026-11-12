@@ -1,0 +1,8 @@
+name = "sociarax"
+compatibility_date = "2026-11-12"
+
+[vars]
+BUN_INSTALL_ARGS = "--no-frozen-lockfile"
+
+[build]
+command = "npm run build"
