@@ -385,6 +385,32 @@ async function syncDocToFirestore(
   }
 }
 
+export async function syncBatchToFirestore(
+  collection: string, 
+  items: Array<{ id: string; data: any }>
+): Promise<{ success: boolean; written: number; error?: string }> {
+  if (!items || items.length === 0) return { success: true, written: 0 };
+  try {
+    const db = getFirestoreInstance();
+    const CHUNK_SIZE = 400;
+    let written = 0;
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      const batch = db.batch();
+      for (const item of chunk) {
+        const ref = db.collection(collection).doc(item.id);
+        batch.set(ref, item.data, { merge: true });
+      }
+      await batch.commit();
+      written += chunk.length;
+    }
+    return { success: true, written };
+  } catch (err: any) {
+    console.warn(`[FIRESTORE BATCH SYNC NOTICE] ${collection}:`, err?.message || err);
+    return { success: false, written: 0, error: err?.message };
+  }
+}
+
 async function deleteDocFromFirestore(collection: string, docId: string): Promise<void> {
   try {
     const db = getFirestoreInstance();

@@ -162,8 +162,10 @@ export function decryptSecret(encryptedPayload: string): string {
   const candidates = [
     process.env.TOTP_ENCRYPTION_KEY?.trim(),
     process.env.SESSION_SECRET?.trim(),
+    process.env.JWT_SECRET?.trim(),
     process.env.DATA_ENCRYPTION_KEY?.trim(),
     process.env.ENCRYPTION_KEY?.trim(),
+    'sociarax_session_super_secret_jwt_hmac_2026',
     'sociarax_default_master_encryption_key_2026',
     'sociarax_totp_encryption_secret_key',
     'sociarax_super_secret_session_key_min_32_chars',

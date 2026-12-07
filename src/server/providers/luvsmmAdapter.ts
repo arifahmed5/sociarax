@@ -21,7 +21,6 @@ export class LuvsmmAdapter implements ProviderAdapter {
     cleanKey = cleanKey.replace(/^(?:api[-_]?key|key)\s*[:=]\s*/i, '');
     const formData = new URLSearchParams();
     formData.append('key', cleanKey);
-    formData.append('api_key', cleanKey);
     for (const [key, value] of Object.entries(bodyParams)) {
       if (value !== undefined && value !== null) {
         formData.append(key, String(value));
@@ -58,7 +57,7 @@ export class LuvsmmAdapter implements ProviderAdapter {
     } catch (err: any) {
       clearTimeout(timeoutId);
       if (err.name === 'AbortError') {
-        throw new Error('Provider connection timed out after 15 seconds');
+        throw new Error(`Provider connection timed out after ${Math.round(timeoutMs / 1000)} seconds`);
       }
       throw err;
     }
@@ -135,7 +134,7 @@ export class LuvsmmAdapter implements ProviderAdapter {
 
   async getServices(apiUrl: string, apiKey: string): Promise<{ success: boolean; services: ProviderServiceItem[]; error?: string }> {
     try {
-      const data = await this.makeRequest(apiUrl, apiKey, { action: 'services' }, 35000);
+      const data = await this.makeRequest(apiUrl, apiKey, { action: 'services' }, 24000);
       const list = Array.isArray(data) 
         ? data 
         : (data && Array.isArray(data.services) ? data.services : (data && Array.isArray(data.data) ? data.data : null));

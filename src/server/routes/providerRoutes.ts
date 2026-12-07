@@ -539,14 +539,13 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
     return;
   }
 
-  const db = getDbPool();
-  if (!db) {
-    releaseSyncLock();
-    res.status(503).json({ success: false, error: 'Database service unavailable' });
-    return;
-  }
-
   try {
+    const db = getDbPool();
+    if (!db) {
+      res.status(503).json({ success: false, error: 'Database service unavailable' });
+      return;
+    }
+
     let provRes = await db.query('SELECT * FROM api_providers WHERE id = $1', [providerId]);
     if (provRes.rowCount === 0) {
       provRes = await db.query('SELECT * FROM api_providers LIMIT 1');
@@ -557,7 +556,13 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
     }
 
     const prov = provRes.rows[0];
-    let apiKey = decryptSecret(prov.api_key_encrypted);
+    let apiKey = (req.query?.apiKey as string) || (req.headers['x-api-key'] as string) || (req.headers['x-provider-api-key'] as string) || '';
+    if (!apiKey) {
+      apiKey = decryptSecret(prov.api_key_encrypted);
+    }
+    if (!apiKey && prov.api_key_encrypted && !prov.api_key_encrypted.includes(':')) {
+      apiKey = prov.api_key_encrypted.trim();
+    }
     if ((!apiKey || apiKey === 'demo_encrypted_key' || apiKey.includes('demo_')) && process.env.LUVSMM_API_KEY) {
       apiKey = process.env.LUVSMM_API_KEY.trim();
     }

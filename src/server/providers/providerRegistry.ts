@@ -107,7 +107,10 @@ class ProviderRegistry {
 
       const row = res.rows[0];
       let decryptedKey = decryptSecret(row.api_key_encrypted);
-      if (!decryptedKey || decryptedKey === 'demo_encrypted_key' || decryptedKey.includes('demo_')) {
+      if (!decryptedKey && row.api_key_encrypted && !row.api_key_encrypted.includes(':')) {
+        decryptedKey = row.api_key_encrypted.trim();
+      }
+      if ((!decryptedKey || decryptedKey === 'demo_encrypted_key' || decryptedKey.includes('demo_')) && process.env.LUVSMM_API_KEY) {
         decryptedKey = process.env.LUVSMM_API_KEY?.trim() || '';
       }
       return {
