@@ -35,9 +35,9 @@ export async function executeOrderAutoRefund(
       return { refunded: false, error: 'Order charge is zero' };
     }
 
-    // Check idempotency: already refunded?
+    // Check idempotency: already refunded? (Supports both REFUND and legacy positive ORDER_PAYMENT refunds)
     const existingRefund = await db.query(
-      "SELECT id FROM wallet_transactions WHERE reference_type = 'order' AND reference_id = $1 AND type = 'REFUND'",
+      "SELECT id FROM wallet_transactions WHERE reference_type = 'order' AND reference_id = $1 AND (type = 'REFUND' OR (type = 'ORDER_PAYMENT' AND CAST(amount AS NUMERIC) > 0))",
       [String(ord.id)]
     );
     if (existingRefund.rowCount && existingRefund.rowCount > 0) {
@@ -49,28 +49,43 @@ export async function executeOrderAutoRefund(
       return { refunded: false, error: 'User not found' };
     }
 
-    const balBefore = parseFloat(uRes.rows[0].wallet_balance || '0');
+    const balBefore = parseFloat(String(uRes.rows[0].wallet_balance));
+    if (!Number.isFinite(balBefore)) {
+      return { refunded: false, error: 'Corrupted user wallet balance; auto-refund aborted for safety' };
+    }
     const balAfter = parseFloat((balBefore + ordCharge).toFixed(4));
 
-    await db.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balAfter, ord.user_id]);
-    await db.query(`
-      INSERT INTO wallet_transactions (
-        user_id, type, amount, balance_before, balance_after, currency,
-        reference_type, reference_id, description
-      )
-      VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
-    `, [
-      ord.user_id,
-      ordCharge,
-      balBefore,
-      balAfter,
-      String(ord.id),
-      `Auto-refund for Order #${ord.id}: ${reason}`
-    ]);
+    const updRes = await db.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balAfter, ord.user_id]);
+    if (!updRes.rowCount || updRes.rowCount !== 1) {
+      return { refunded: false, error: 'Failed to credit refund to user wallet' };
+    }
 
-    // Ensure order reflects refunded status if it was pending/failed
-    if (ord.status !== 'refunded') {
-      await db.query("UPDATE orders SET status = 'refunded', updated_at = CURRENT_TIMESTAMP WHERE id = $1", [ord.id]);
+    try {
+      const txRes = await db.query(`
+        INSERT INTO wallet_transactions (
+          user_id, type, amount, balance_before, balance_after, currency,
+          reference_type, reference_id, description
+        )
+        VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
+      `, [
+        ord.user_id,
+        ordCharge,
+        balBefore,
+        balAfter,
+        String(ord.id),
+        `Auto-refund for Order #${ord.id}: ${reason}`
+      ]);
+      if (!txRes.rowCount || txRes.rowCount !== 1) {
+        throw new Error('Failed to record refund wallet transaction');
+      }
+
+      // Ensure order reflects refunded status if it was pending/failed
+      if (ord.status !== 'refunded') {
+        await db.query("UPDATE orders SET status = 'refunded', updated_at = CURRENT_TIMESTAMP WHERE id = $1", [ord.id]);
+      }
+    } catch (txErr) {
+      await db.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balBefore, ord.user_id]).catch(() => {});
+      throw txErr;
     }
 
     console.log(`[AUTO-REFUND] Successfully refunded ₹${ordCharge} to user ${uRes.rows[0].username || ord.user_id} for Order #${ord.id} (${reason})`);
@@ -107,6 +122,13 @@ export async function triggerProviderAutoSync(): Promise<{ success: boolean; act
     const usdRate = parseFloat(usdSetting?.value) || 88.0;
 
     const ingestResult = await ingestProviderServicesToDatabase(prov, srvRes.services, 35, usdRate);
+    if (!ingestResult.success) {
+      return {
+        success: false,
+        error: ingestResult.message || 'Provider catalog ingestion or Cloud Firestore sync failed'
+      };
+    }
+
     console.log(`[AUTO-PROVIDER-SYNC COMPLETED] ${ingestResult.stats.activeCount} active services verified (+${ingestResult.stats.added} imported). ${ingestResult.stats.deactivated} discontinued/closed services marked inactive.`);
 
     return { 
@@ -170,9 +192,9 @@ export async function triggerOrderRefundWatchdog(): Promise<number> {
  */
 export async function syncFromLiveProductionWebsite(): Promise<void> {
   // If running in production on Render, DO NOT call self over external network!
-  // Doing so causes a recursive self-poll loop that downloads the full database backup every 5 minutes.
+  // Doing so causes a recursive self-poll loop or overwrites authoritative Firestore data with stale Render backups.
   const isRender = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.IS_RENDER || process.env.NODE_ENV === 'production');
-  if (isRender) {
+  if (isRender || process.env.ENABLE_LEGACY_RENDER_SYNC !== 'true') {
     return;
   }
 
@@ -197,29 +219,25 @@ export async function syncFromLiveProductionWebsite(): Promise<void> {
 
     const store = getDataStore();
 
-    // 1. Users
+    // 1. Users (Never overwrite newer local/Firestore records or clobber finite balances with non-numeric data)
     if (Array.isArray(backup.tables.users)) {
       const uMap = new Map();
       for (const u of store.users) uMap.set(Number(u.id), u);
       for (const ru of backup.tables.users) {
-        let id = Number(ru.id);
+        const id = Number(ru.id);
         const email = (ru.email || '').toLowerCase().trim();
-        // Protect rohan_pooran at ID 60 if Render test user with same ID comes in
-        if (id === 60 && email !== 'rohanpooran2@gmail.com') {
-          id = 62;
-          ru.id = 62;
-        }
+        if (!Number.isFinite(parseFloat(String(ru.wallet_balance)))) continue;
         if (!uMap.has(id)) {
           uMap.set(id, ru);
         } else {
           const existing = uMap.get(id);
           const existingEmail = (existing.email || '').toLowerCase().trim();
+          const existingTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
+          const remoteTime = new Date(ru.updated_at || ru.created_at || 0).getTime();
           if (existingEmail && email && existingEmail !== email) {
-            // ID conflict between different users: place incoming user in next available slot
-            const newId = Math.max(...Array.from(uMap.keys()), 62) + 1;
-            ru.id = newId;
-            uMap.set(newId, ru);
-          } else {
+            continue;
+          }
+          if (remoteTime > existingTime) {
             uMap.set(id, { ...existing, ...ru });
           }
         }
@@ -282,9 +300,8 @@ export async function syncFromLiveProductionWebsite(): Promise<void> {
 export function startBackgroundSyncDaemon() {
   console.log('[AUTONOMOUS DAEMON] SociaraX Provider Sync & Auto-Refund Guard loaded.');
 
-  // Run initial sync on boot only in local dev environment
-  const isRender = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.IS_RENDER || process.env.NODE_ENV === 'production');
-  if (!isRender) {
+  // Firestore is the authoritative source of truth across all environments; never pull stale Render backups over Firestore.
+  if (process.env.ENABLE_LEGACY_RENDER_SYNC === 'true') {
     const initProdSyncTimer = setTimeout(() => {
       syncFromLiveProductionWebsite().catch(() => {});
     }, 2000);

@@ -480,7 +480,7 @@ providerRouter.post('/:id/test', requireAdminAuth, async (req: Request, res: Res
           last_checked_at = CURRENT_TIMESTAMP,
           last_error = NULL
         WHERE id = $3
-      `, [balToStore, provCurrency, providerId]);
+      `, [balToStore, provCurrency, prov.id]);
 
       const liveRateObj = await getLiveUsdToInrRate();
       const inrEquiv = provCurrency === 'USD' ? (testResult.balance * liveRateObj.rate) : testResult.balance;
@@ -505,7 +505,7 @@ providerRouter.post('/:id/test', requireAdminAuth, async (req: Request, res: Res
           last_checked_at = CURRENT_TIMESTAMP,
           last_error = $1
         WHERE id = $2
-      `, [errMsg, providerId]);
+      `, [errMsg, prov.id]);
 
       res.status(400).json({
         success: false,
@@ -601,6 +601,17 @@ providerRouter.get('/:id/services', requireAdminAuth, async (req: Request, res: 
       30, // Default 30% markup on newly discovered services
       usdRate
     );
+
+    if (!ingestResult.success) {
+      res.status(500).json({
+        success: false,
+        importedToDatabase: false,
+        parityAchieved: ingestResult.parityAchieved,
+        error: ingestResult.message || 'Failed to persist scanned services to database',
+        stats: ingestResult.stats
+      });
+      return;
+    }
 
     // Return projected lightweight services to avoid serializing redundant megabytes over HTTP
     const projectedServices = result.services.map((s: any) => ({

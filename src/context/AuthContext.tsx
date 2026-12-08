@@ -591,9 +591,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminToken(null);
   };
 
-  const updateLocalWalletBalance = (newBalance: number) => {
-    setUser(prev => prev ? { ...prev, walletBalance: newBalance } : null);
-  };
+  const updateLocalWalletBalance = useCallback((newBalance: number) => {
+    const parsed = Number(newBalance);
+    if (!Number.isFinite(parsed)) return;
+    setUser(prev => prev ? { ...prev, walletBalance: parsed } : null);
+  }, []);
 
   // Admin Login Step 1
   const adminLoginStep1 = async (email: string, password: string) => {

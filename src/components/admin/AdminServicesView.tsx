@@ -359,6 +359,7 @@ export const AdminServicesView: React.FC = () => {
           <button
             onClick={() => {
               setSyncStats(null);
+              setSyncNotice(null);
               setIsSyncModalOpen(true);
             }}
             className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-xs sm:text-sm font-bold shadow-lg shadow-indigo-600/30 flex items-center gap-2 transition-all cursor-pointer"
@@ -992,10 +993,17 @@ export const AdminServicesView: React.FC = () => {
                   100% Real Provider API Scan & Sync
                 </h3>
                 <p className="text-xs text-slate-400">
-                  {adminProviders[0]?.name || 'LuvSMM Main'} &bull; <span className="font-mono text-indigo-300">https://luvsmm.com/api/v2</span>
+                  {adminProviders[0]?.name || 'LuvSMM Main'} &bull; <span className="font-mono text-indigo-300">{adminProviders[0]?.apiUrl || 'https://luvsmm.com/api/v2'}</span>
                 </p>
               </div>
             </div>
+
+            {syncNotice && syncNotice.type === 'error' && !isSyncing && (
+              <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs flex items-start gap-2.5">
+                <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{syncNotice.message}</span>
+              </div>
+            )}
 
             {/* Results Screen if Scan finished */}
             {syncStats ? (

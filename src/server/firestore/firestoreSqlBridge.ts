@@ -101,12 +101,14 @@ let saveDebounceTimer: any = null;
 
 // Firestore Health & Diagnostics State
 let firestoreHealthState: 'connected' | 'connecting' | 'degraded' = 'connecting';
+let firestoreDegradedReason: 'quota_exceeded' | 'connection_error' | null = null;
 let lastSyncTimestamp: number | null = null;
 let firestoreErrorCount = 0;
 
 export function getFirestoreHealth() {
   return {
     status: firestoreHealthState,
+    reason: firestoreDegradedReason,
     lastSyncTimestamp,
     pendingQueueLength: store._pending_sync ? store._pending_sync.length : 0,
     errorCount: firestoreErrorCount,
@@ -195,6 +197,10 @@ function initStore() {
       if (raw._counters) {
         store._counters = raw._counters;
       }
+      // Clean out legacy synthetic test artifact if present in bundled snapshot
+      store.users = (store.users || []).filter(
+        (u: any) => !(Number(u.id) === 62 && u.username === 'brand_new_test_user_xyz' && u.wallet_balance === 'SOCXTEST')
+      );
       console.log(`[DATA AUTHORITY] Loaded snapshot into memory (${store.users.length} users, ${store.services.length} services, ${store.orders.length} orders).`);
       logMemoryUsage('POST_SNAPSHOT_BOOT');
     }
@@ -305,6 +311,7 @@ export async function flushPendingFirestoreSync(): Promise<{ flushed: number; re
         ]);
         flushed++;
         firestoreHealthState = 'connected';
+        firestoreDegradedReason = null;
         lastSyncTimestamp = Date.now();
       } catch (err: any) {
         item.attempts = (item.attempts || 0) + 1;
@@ -346,14 +353,19 @@ async function syncDocToFirestore(
         new Promise((_, reject) => setTimeout(() => reject(new Error(`Firestore write timeout (5000ms) on ${collection}/${docId}`)), 5000))
       ]);
       firestoreHealthState = 'connected';
+      firestoreDegradedReason = null;
       lastSyncTimestamp = Date.now();
       return;
     } catch (err: any) {
       lastError = err;
       firestoreErrorCount++;
-      const isQuota = err?.message?.includes('RESOURCE_EXHAUSTED') || err?.message?.includes('Quota');
+      const errMsg = String(err?.message || err || '');
+      const isQuota = errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('Quota');
       if (isQuota) {
         firestoreHealthState = 'degraded';
+        firestoreDegradedReason = 'quota_exceeded';
+        // Quota exhaustion won't recover within milliseconds; fail fast instead of burning retries
+        break;
       }
       if (attempt < maxRetries) {
         // Exponential backoff: 300ms, 900ms, 2700ms
@@ -365,10 +377,11 @@ async function syncDocToFirestore(
   // All retries failed:
   if (isCritical) {
     firestoreHealthState = 'degraded';
+    if (!firestoreDegradedReason) firestoreDegradedReason = 'connection_error';
     console.error(`[CRITICAL FIRESTORE PERSISTENCE FAILURE] ${collection}/${docId}:`, lastError?.message || lastError);
     // CRITICAL: Reject immediately. Do NOT enqueue failed critical financial mutations into background queue
     // to prevent resurrecting abandoned or rolled-back transactions later.
-    throw new Error(`[CRITICAL_PERSISTENCE_FAILURE] Failed to persist critical record to ${collection}/${docId} after ${maxRetries} attempts: ${lastError?.message || 'Unknown Firestore error'}`);
+    throw new Error(`[CRITICAL_PERSISTENCE_FAILURE] Failed to persist critical record to ${collection}/${docId} after ${attempt} attempt(s): ${lastError?.message || 'Unknown Firestore error'}`);
   } else {
     // Non-critical mutations can be safely queued for background flush
     enqueuePendingSync({
@@ -431,19 +444,20 @@ async function deleteDocFromFirestore(collection: string, docId: string): Promis
  * Hydrates ALL 17 collections from Cloud Firestore into in-memory store and updates disk snapshot.
  * Cloud Firestore authoritative records cleanly overwrite snapshot records ({ ...existing, ...firestoreData }).
  */
-export async function syncFromCloudFirestore(): Promise<void> {
+export async function syncFromCloudFirestore(options: { forceFullCatalog?: boolean } = {}): Promise<void> {
+  let hadQuotaError = false;
+  let hadCoreError = false;
   try {
     const db = getFirestoreInstance();
-    const collectionsToSync = [
+    // Sync compact core financial & identity collections BEFORE large static catalog collections
+    const coreCollections = [
       'system_settings',
       'users',
       'admin_security',
       'api_providers',
-      'service_categories',
-      'services',
+      'payment_requests',
       'orders',
       'wallet_transactions',
-      'payment_requests',
       'support_tickets',
       'ticket_messages',
       'user_banners',
@@ -453,16 +467,29 @@ export async function syncFromCloudFirestore(): Promise<void> {
       'notifications',
       'password_resets'
     ];
+    const catalogCollections = ['service_categories', 'services'];
+    const collectionsToSync = [...coreCollections, ...catalogCollections];
+
+    const pendingByCol = new Map<string, Map<string | number, any>>();
+    for (const p of store._pending_sync || []) {
+      if (!pendingByCol.has(p.collection)) pendingByCol.set(p.collection, new Map());
+      const pKey = isNaN(Number(p.id)) ? String(p.id) : Number(p.id);
+      pendingByCol.get(p.collection)!.set(pKey, p.data);
+    }
+
+    const catalogSyncedAt = Number(store._counters?.services_synced_at || 0);
+    const catalogRecentlySynced = !options.forceFullCatalog &&
+      store.services.length > 0 &&
+      catalogSyncedAt > 0 &&
+      (Date.now() - catalogSyncedAt) < 6 * 60 * 60 * 1000;
 
     for (const colName of collectionsToSync) {
+      if (catalogRecentlySynced && (colName === 'services' || colName === 'service_categories')) {
+        continue;
+      }
       try {
         const isSettings = colName === 'system_settings';
-        const existingMap = new Map<string | number, any>();
-        const currentList = (store as any)[colName] || [];
-        for (const item of currentList) {
-          const key = isSettings ? String(item.key) : (isNaN(Number(item.id)) ? String(item.id) : Number(item.id));
-          existingMap.set(key, item);
-        }
+        const fetchedMap = new Map<string | number, any>();
 
         const PAGE_SIZE = 1000;
         let lastDoc: any = null;
@@ -484,13 +511,11 @@ export async function syncFromCloudFirestore(): Promise<void> {
             const data = doc.data();
             if (isSettings) {
               const key = String(data.key || doc.id);
-              const existing = existingMap.get(key);
-              existingMap.set(key, { ...existing, ...data, key });
+              fetchedMap.set(key, { ...data, key });
             } else {
               const numId = Number(data.id || doc.id);
               const key = !isNaN(numId) && numId > 0 ? numId : String(data.id || doc.id);
-              const existing = existingMap.get(key);
-              existingMap.set(key, { ...existing, ...data, id: key });
+              fetchedMap.set(key, { ...data, id: key });
             }
           });
 
@@ -502,51 +527,99 @@ export async function syncFromCloudFirestore(): Promise<void> {
           }
         }
 
-        if (totalDocs > 0) {
-          const mergedList = Array.from(existingMap.values());
-          if (['orders', 'wallet_transactions', 'payment_requests', 'support_tickets', 'ticket_messages', 'audit_logs', 'fraud_rejection_audits', 'notifications'].includes(colName)) {
-            mergedList.sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
-          } else if (!isSettings) {
-            mergedList.sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+        // Preserve any uncommitted non-critical mutations queued in _pending_sync for this collection
+        const pendingColMap = pendingByCol.get(colName);
+        if (pendingColMap) {
+          for (const [pKey, pData] of pendingColMap.entries()) {
+            fetchedMap.set(pKey, { ...fetchedMap.get(pKey), ...pData });
           }
-          (store as any)[colName] = mergedList;
+        }
+
+        if (totalDocs > 0 || (store as any)[colName]?.length === 0) {
+          const authoritativeList = Array.from(fetchedMap.values());
+          if (['orders', 'wallet_transactions', 'payment_requests', 'support_tickets', 'ticket_messages', 'audit_logs', 'fraud_rejection_audits', 'notifications'].includes(colName)) {
+            authoritativeList.sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+          } else if (!isSettings) {
+            authoritativeList.sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+          }
+          (store as any)[colName] = authoritativeList;
 
           if (!isSettings && store._counters) {
             let maxId = 0;
-            for (const item of mergedList) {
+            for (const item of authoritativeList) {
               const n = Number(item.id);
               if (!isNaN(n) && n > maxId) maxId = n;
             }
             store._counters[colName] = Math.max(store._counters[colName] || 0, maxId);
           }
+
+          if (colName === 'services' && totalDocs > 0) {
+            store._counters.services_synced_at = Date.now();
+          }
         }
       } catch (colErr: any) {
-        console.warn(`[FIRESTORE HYDRATION NOTICE] Collection ${colName}:`, colErr?.message || colErr);
+        const msg = String(colErr?.message || colErr || '');
+        if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota')) {
+          hadQuotaError = true;
+        }
+        if (coreCollections.includes(colName) || (colName === 'services' && store.services.length === 0)) {
+          hadCoreError = true;
+        }
+        console.warn(`[FIRESTORE HYDRATION NOTICE] Collection ${colName}:`, msg);
+        if (colName === 'users') {
+          // Targeted 1-doc recovery for any user with corrupted/non-numeric cached wallet_balance
+          for (const u of store.users) {
+            if (!Number.isFinite(parseFloat(String(u?.wallet_balance)))) {
+              try {
+                const docSnap = await db.collection('users').doc(String(u.id)).get();
+                if (docSnap.exists) {
+                  Object.assign(u, docSnap.data(), { id: u.id });
+                }
+              } catch (_) {}
+            }
+          }
+        }
+        if (hadQuotaError) {
+          // Stop reading remaining collections once daily quota is exhausted
+          break;
+        }
       }
     }
 
-    // Also sync _counters collection
-    try {
-      const counterSnap = await db.collection('_counters').get();
-      if (!counterSnap.empty) {
-        counterSnap.forEach(doc => {
-          const d = doc.data();
-          const val = Number(d.currentId || d.last_id || d.value);
-          if (!isNaN(val)) {
-            store._counters[doc.id] = Math.max(store._counters[doc.id] || 0, val);
-          }
-        });
-      }
-    } catch (_) {}
+    // Also sync _counters collection if quota allows
+    if (!hadQuotaError) {
+      try {
+        const counterSnap = await db.collection('_counters').get();
+        if (!counterSnap.empty) {
+          counterSnap.forEach(doc => {
+            const d = doc.data();
+            const val = Number(d.currentId || d.last_id || d.value);
+            if (!isNaN(val)) {
+              store._counters[doc.id] = Math.max(store._counters[doc.id] || 0, val);
+            }
+          });
+        }
+      } catch (_) {}
+    }
 
-    firestoreHealthState = 'connected';
-    lastSyncTimestamp = Date.now();
+    if (hadCoreError) {
+      firestoreHealthState = 'degraded';
+      firestoreDegradedReason = hadQuotaError ? 'quota_exceeded' : 'connection_error';
+    } else {
+      firestoreHealthState = 'connected';
+      firestoreDegradedReason = null;
+      lastSyncTimestamp = Date.now();
+    }
     saveSnapshotToDiskImmediate();
-    await flushPendingFirestoreSync();
-    console.log(`[FIRESTORE HYDRATION COMPLETE] 17 collections synced (${store.users.length} users, ${store.services.length} services, ${store.orders.length} orders).`);
+    if (!hadQuotaError) {
+      await flushPendingFirestoreSync();
+    }
+    console.log(`[FIRESTORE HYDRATION COMPLETE] Synced (${store.users.length} users, ${store.services.length} services, ${store.orders.length} orders, health=${firestoreHealthState}).`);
   } catch (err: any) {
     firestoreHealthState = 'degraded';
-    console.warn('[FIRESTORE HYDRATION DELAY]:', err?.message || err);
+    const msg = String(err?.message || err || '');
+    firestoreDegradedReason = (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota')) ? 'quota_exceeded' : 'connection_error';
+    console.warn('[FIRESTORE HYDRATION DELAY]:', msg);
   }
 }
 
@@ -634,6 +707,79 @@ export async function executeFirestoreQuery(text: string, params: any[] = []): P
     console.error('[FIRESTORE BRIDGE QUERY ERROR]:', err?.message || err);
     throw err;
   }
+}
+
+function safeMoney(val: any): number {
+  const n = typeof val === 'number' ? val : parseFloat(String(val ?? '0'));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function splitTopLevelSqlList(str: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "'" && str[i - 1] !== '\\') {
+      if (inSingle && str[i + 1] === "'") {
+        current += "''";
+        i++;
+        continue;
+      }
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (!inSingle) {
+      if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) {
+        parts.push(current.trim());
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) {
+    parts.push(current.trim());
+  }
+  return parts;
+}
+
+function parseInsertColumnsAndValues(sql: string, params: any[]): Record<string, any> | null {
+  const match = sql.match(/insert\s+into\s+[a-z0-9_]+\s*\(([^)]+)\)\s*values\s*\(([\s\S]*?)\)(?:\s+returning|\s+on\s+conflict|;|\s*$)/i);
+  if (!match) return null;
+  const cols = match[1].split(',').map(c => c.trim().replace(/["`]/g, '').toLowerCase());
+  const rawVals = splitTopLevelSqlList(match[2]);
+  const result: Record<string, any> = {};
+  cols.forEach((col, idx) => {
+    const token = rawVals[idx];
+    if (token === undefined) return;
+    const paramMatch = token.match(/^\$(\d+)$/);
+    if (paramMatch) {
+      result[col] = params[parseInt(paramMatch[1], 10) - 1];
+      return;
+    }
+    const lowerTok = token.toLowerCase();
+    if (lowerTok === 'null') {
+      result[col] = null;
+    } else if (lowerTok === 'true') {
+      result[col] = true;
+    } else if (lowerTok === 'false') {
+      result[col] = false;
+    } else if (lowerTok === 'current_timestamp' || lowerTok === 'now()') {
+      result[col] = new Date().toISOString();
+    } else if (token.startsWith("'") && token.endsWith("'")) {
+      result[col] = token.slice(1, -1).replace(/''/g, "'");
+    } else if (/^-?\d+(\.\d+)?$/.test(token)) {
+      result[col] = Number(token);
+    } else {
+      result[col] = token;
+    }
+  });
+  return result;
 }
 
 export function getPrimaryTable(lowerSql: string): string {
@@ -758,23 +904,64 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       return { rows: [doc], rowCount: 1 };
     }
     if (lowerSql.startsWith('update') && lowerSql.includes('admin_security')) {
-      const id = Number(params[params.length - 1]);
-      const targetAdmin = store.admin_security.find(a => a.id === id) || store.admin_security[0];
+      let targetAdmin: any = null;
+      const idWhereMatch = lowerSql.match(/where[\s\S]*\bid\s*=\s*\$(\d+)/i);
+      const emailWhereMatch = lowerSql.match(/lower\(email\)\s*=\s*lower\(\$(\d+)\)|lower\(email\)\s*=\s*\$(\d+)/i);
+      const targetId = idWhereMatch ? Number(params[parseInt(idWhereMatch[1], 10) - 1]) : NaN;
+      const emailIdxStr = emailWhereMatch ? (emailWhereMatch[1] || emailWhereMatch[2]) : '';
+      const targetEmail = emailIdxStr ? String(params[parseInt(emailIdxStr, 10) - 1] || '').toLowerCase().trim() : '';
+
+      if (!isNaN(targetId) && targetId > 0) {
+        targetAdmin = store.admin_security.find(a => Number(a.id) === targetId);
+      }
+      if (!targetAdmin && targetEmail) {
+        targetAdmin = store.admin_security.find(a => String(a.email || '').toLowerCase().trim() === targetEmail);
+      }
+      if (!targetAdmin && !idWhereMatch && !emailWhereMatch && params.length > 0) {
+        const lastId = Number(params[params.length - 1]);
+        targetAdmin = store.admin_security.find(a => Number(a.id) === lastId);
+      }
+
       if (targetAdmin) {
-        if (lowerSql.includes('password_hash = $')) {
-          targetAdmin.password_hash = String(params[0]);
+        const prevSnapshot = { ...targetAdmin };
+        const emailSetMatch = sql.match(/\bemail\s*=\s*\$(\d+)/i);
+        if (emailSetMatch && !sql.match(/where[\s\S]*\bemail\s*=\s*\$(\d+)/i)?.[1]?.includes(emailSetMatch[1])) {
+          targetAdmin.email = String(params[parseInt(emailSetMatch[1], 10) - 1] || '').toLowerCase().trim();
+        }
+        const passSetMatch = lowerSql.match(/\bpassword_hash\s*=\s*\$(\d+)/i);
+        if (passSetMatch) {
+          targetAdmin.password_hash = String(params[parseInt(passSetMatch[1], 10) - 1]);
+        }
+        const totpSecretMatch = lowerSql.match(/\btotp_secret_encrypted\s*=\s*\$(\d+)/i);
+        if (totpSecretMatch) {
+          targetAdmin.totp_secret_encrypted = String(params[parseInt(totpSecretMatch[1], 10) - 1]);
+        }
+        if (lowerSql.includes('totp_enabled = true')) {
+          targetAdmin.totp_enabled = true;
+        } else if (lowerSql.includes('totp_enabled = false')) {
+          targetAdmin.totp_enabled = false;
+        } else {
+          const totpEnabledMatch = lowerSql.match(/\btotp_enabled\s*=\s*\$(\d+)/i);
+          if (totpEnabledMatch) {
+            targetAdmin.totp_enabled = Boolean(params[parseInt(totpEnabledMatch[1], 10) - 1]);
+          }
         }
         if (lowerSql.includes('failed_attempts = 0')) {
           targetAdmin.failed_attempts = 0;
           targetAdmin.locked_until = null;
         } else if (lowerSql.includes('failed_attempts = failed_attempts + 1')) {
-          targetAdmin.failed_attempts = (targetAdmin.failed_attempts || 0) + 1;
+          targetAdmin.failed_attempts = (Number(targetAdmin.failed_attempts) || 0) + 1;
         }
         if (lowerSql.includes('last_login_at =')) {
           targetAdmin.last_login_at = new Date().toISOString();
         }
         targetAdmin.updated_at = new Date().toISOString();
-        await syncDocToFirestore('admin_security', String(targetAdmin.id), targetAdmin, { critical: true });
+        try {
+          await syncDocToFirestore('admin_security', String(targetAdmin.id), targetAdmin, { critical: true });
+        } catch (syncErr) {
+          Object.assign(targetAdmin, prevSnapshot);
+          throw syncErr;
+        }
         saveSnapshotToDisk();
         return { rows: [targetAdmin], rowCount: 1 };
       }
@@ -944,13 +1131,13 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
   }
 
   // 5. Users
-  if (lowerSql.includes('from users') || lowerSql.includes('update users') || lowerSql.includes('insert into users')) {
+  if (primaryTable === 'users' || (!primaryTable && (lowerSql.includes('from users') || lowerSql.includes('update users') || lowerSql.includes('insert into users')))) {
     if (lowerSql.startsWith('select')) {
       // 5a. Admin report aggregation for users
       if (lowerSql.includes('total_users') || (lowerSql.includes('count(*)') && lowerSql.includes('total_user_wallet_balance'))) {
         const total = store.users.length;
         const active = store.users.filter(u => u.status === 'active').length;
-        const totalBal = store.users.reduce((s, u) => s + (parseFloat(u.wallet_balance) || 0), 0);
+        const totalBal = store.users.reduce((s, u) => s + safeMoney(u.wallet_balance), 0);
         return {
           rows: [{
             total_users: total,
@@ -959,6 +1146,28 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
           }],
           rowCount: 1
         };
+      }
+
+      // 5a2. Referral aggregate stats on users table
+      if (lowerSql.includes('active_referrers_count') || lowerSql.includes('total_referred_signups')) {
+        const referrers = new Set(store.users.map(u => Number(u.referred_by_id)).filter(id => Number.isFinite(id) && id > 0));
+        const referredCount = store.users.filter(u => u.referred_by_id !== null && u.referred_by_id !== undefined && Number(u.referred_by_id) > 0).length;
+        return {
+          rows: [{
+            active_referrers_count: String(referrers.size),
+            total_referred_signups: String(referredCount)
+          }],
+          rowCount: 1
+        };
+      }
+
+      if (lowerSql.includes('count(distinct id)') && lowerSql.includes('referred_by_id = $1')) {
+        const refById = Number(params[0]);
+        const referred = store.users.filter(u =>
+          Number(u.referred_by_id) === refById &&
+          (!lowerSql.includes("status = 'active'") || String(u.status).toLowerCase() === 'active')
+        );
+        return { rows: [{ total: String(referred.length), count: String(referred.length) }], rowCount: 1 };
       }
 
       // 5b. Admin Users List with joined order totals (LEFT JOIN orders)
@@ -992,23 +1201,63 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         for (const o of store.orders) {
           const uId = Number(o.user_id);
           orderCountMap.set(uId, (orderCountMap.get(uId) || 0) + 1);
-          orderSpentMap.set(uId, (orderSpentMap.get(uId) || 0) + (parseFloat(o.charge) || 0));
+          orderSpentMap.set(uId, (orderSpentMap.get(uId) || 0) + safeMoney(o.charge));
         }
 
-        const rows = userList.map(u => ({
-          ...u,
-          wallet_balance: u.wallet_balance !== undefined ? String(u.wallet_balance) : '0.0000',
-          total_orders: orderCountMap.get(u.id) || 0,
-          total_spent: (orderSpentMap.get(u.id) || 0).toFixed(4)
-        }));
+        const rows = userList.map(u => {
+          const uId = Number(u.id);
+          return {
+            ...u,
+            wallet_balance: safeMoney(u.wallet_balance).toFixed(4),
+            total_orders: orderCountMap.get(uId) || 0,
+            total_spent: (orderSpentMap.get(uId) || 0).toFixed(4)
+          };
+        });
 
-        rows.sort((a, b) => (b.id || 0) - (a.id || 0));
+        rows.sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+        return { rows, rowCount: rows.length };
+      }
+
+      if (lowerSql.includes('group by role')) {
+        const grouped = new Map<string, number>();
+        for (const u of store.users) {
+          const r = String(u.role || 'user').toLowerCase();
+          grouped.set(r, (grouped.get(r) || 0) + 1);
+        }
+        const rows = Array.from(grouped.entries()).map(([role, count]) => ({
+          role,
+          count: String(count)
+        }));
         return { rows, rowCount: rows.length };
       }
 
       if (lowerSql.includes('count(*)')) {
         return { rows: [{ c: store.users.length, count: store.users.length, user_count: store.users.length }], rowCount: 1 };
       }
+
+      // 5b2. Profile conflict check: (LOWER(username) = $1 OR LOWER(email) = $2) AND id != $3
+      if (lowerSql.includes('id != $3') || lowerSql.includes('id <> $3')) {
+        const uName = String(params[0] || '').toLowerCase().trim();
+        const uEmail = String(params[1] || '').toLowerCase().trim();
+        const selfId = Number(params[2]);
+        const conflicts = store.users.filter(u =>
+          Number(u.id) !== selfId && (
+            (uName && String(u.username || '').toLowerCase().trim() === uName) ||
+            (uEmail && String(u.email || '').toLowerCase().trim() === uEmail)
+          )
+        );
+        return { rows: conflicts, rowCount: conflicts.length };
+      }
+
+      // 5b3. Referred users lookup: WHERE referred_by_id = $1
+      if (lowerSql.includes('where referred_by_id = $1')) {
+        const refById = Number(params[0]);
+        const list = store.users
+          .filter(u => Number(u.referred_by_id) === refById)
+          .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+        return { rows: list, rowCount: list.length };
+      }
+
       // 5c. User lookup by ID (parameterized $1 or literal number e.g. WHERE id = 2)
       const litIdMatch = lowerSql.match(/where\s+(?:u\.)?id\s*=\s*(\d+)/i);
       if (
@@ -1020,7 +1269,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       ) {
         const uId = litIdMatch ? Number(litIdMatch[1]) : Number(params[0] || 0);
         const emailParam = params[1] ? String(params[1]).toLowerCase().trim() : '';
-        let found = store.users.find(u => (uId > 0 && Number(u.id) === uId) || (emailParam && String(u.email || '').toLowerCase() === emailParam));
+        let found = store.users.find(u => (uId > 0 && Number(u.id) === uId) || (emailParam && String(u.email || '').toLowerCase().trim() === emailParam));
         if (!found && uId > 0) {
           found = store.users.find(u => Number(u.id) === uId);
         }
@@ -1068,17 +1317,17 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
 
-      if (lowerSql.includes('where email = $1') || lowerSql.includes('where lower(email) = $1')) {
+      if (lowerSql.includes('where email = $1') || lowerSql.includes('where lower(email) = $1') || lowerSql.includes('where lower(email) = lower($1)')) {
         const email = String(params[0] || '').toLowerCase().trim();
         const found = store.users.find(u => String(u.email || '').toLowerCase() === email);
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
-      if (lowerSql.includes('where username = $1') || lowerSql.includes('where lower(username) = $1')) {
+      if (lowerSql.includes('where username = $1') || lowerSql.includes('where lower(username) = $1') || lowerSql.includes('where lower(username) = lower($1)')) {
         const uname = String(params[0] || '').toLowerCase().trim();
         const found = store.users.find(u => String(u.username || '').toLowerCase() === uname);
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
-      if (lowerSql.includes('where referral_code = $1')) {
+      if (lowerSql.includes('where referral_code = $1') || lowerSql.includes('where upper(referral_code) = $1')) {
         const code = String(params[0] || '').toUpperCase().trim();
         const found = store.users.filter(u => String(u.referral_code || '').toUpperCase() === code);
         return { rows: found, rowCount: found.length };
@@ -1089,54 +1338,128 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
     }
 
     if (lowerSql.startsWith('update users')) {
-      let id = 0;
-      const idMatch = lowerSql.match(/where\s+(?:u\.)?id\s*=\s*(\d+)/);
-      if (idMatch) {
-        id = Number(idMatch[1]);
+      let id = NaN;
+      const whereParamMatch = lowerSql.match(/where[\s\S]*\b(?:u\.)?id\s*=\s*\$(\d+)/i);
+      const idLitMatch = lowerSql.match(/where\s+(?:u\.)?id\s*=\s*(\d+)/i);
+      if (whereParamMatch) {
+        id = Number(params[parseInt(whereParamMatch[1], 10) - 1]);
+      } else if (idLitMatch) {
+        id = Number(idLitMatch[1]);
       } else if (params && params.length > 0) {
         id = Number(params[params.length - 1]);
       }
-      const user = store.users.find(u => u.id === id);
-      if (user) {
-        const prevSnapshot = { ...user };
-        if (lowerSql.includes('wallet_balance = wallet_balance - $1')) {
-          const current = parseFloat(user.wallet_balance || '0');
-          user.wallet_balance = (current - parseFloat(params[0])).toFixed(4);
-        } else if (lowerSql.includes('wallet_balance = wallet_balance + $1')) {
-          const current = parseFloat(user.wallet_balance || '0');
-          user.wallet_balance = (current + parseFloat(params[0])).toFixed(4);
-        } else if (lowerSql.includes('wallet_balance = $1')) {
-          user.wallet_balance = parseFloat(String(params[0])).toFixed(4);
-        }
-        if (lowerSql.includes('referral_code = $1')) {
-          user.referral_code = String(params[0]);
-        }
-        if (lowerSql.includes('password_hash = $1')) {
-          user.password_hash = params[0];
-          if (lowerSql.includes("role = 'admin'")) user.role = 'admin';
-        }
-        if (lowerSql.includes('status = $1') || lowerSql.includes('status = $2')) {
-          user.status = params[0];
-        }
-        if (lowerSql.includes('suspension_reason = $1')) {
-          user.suspension_reason = params[0];
-        }
-        user.updated_at = new Date().toISOString();
-        try {
-          await syncDocToFirestore('users', String(id), user, { critical: true });
-        } catch (syncErr) {
-          Object.assign(user, prevSnapshot);
-          throw syncErr;
-        }
-        saveSnapshotToDisk();
-        return { rows: [user], rowCount: 1 };
+
+      const user = Number.isFinite(id) ? store.users.find(u => Number(u.id) === Number(id)) : undefined;
+      if (!user) {
+        return { rows: [], rowCount: 0 };
       }
-      return { rows: [], rowCount: 0 };
+
+      const prevSnapshot = { ...user };
+
+      // Extract SET section cleanly so WHERE predicates do not interfere
+      const setSectionMatch = sql.match(/update\s+users\s+set\s+([\s\S]*?)(?:\s+where\s+|\s+returning\s+|;|$)/i);
+      const setSql = setSectionMatch ? setSectionMatch[1] : sql;
+      const setLower = setSql.toLowerCase();
+
+      // Wallet balance mutations (strictly validate numeric finiteness)
+      const walSubMatch = setLower.match(/wallet_balance\s*=\s*wallet_balance\s*-\s*\$(\d+)/i);
+      const walAddMatch = setLower.match(/wallet_balance\s*=\s*wallet_balance\s*\+\s*\$(\d+)/i);
+      const walSetMatch = setLower.match(/\bwallet_balance\s*=\s*\$(\d+)/i);
+      if (walSubMatch) {
+        const current = parseFloat(String(user.wallet_balance ?? '0'));
+        const delta = parseFloat(String(params[parseInt(walSubMatch[1], 10) - 1]));
+        if (!Number.isFinite(current) || !Number.isFinite(delta)) {
+          throw new Error(`Invalid wallet balance arithmetic on user #${user.id}`);
+        }
+        user.wallet_balance = (current - delta).toFixed(4);
+      } else if (walAddMatch) {
+        const current = parseFloat(String(user.wallet_balance ?? '0'));
+        const delta = parseFloat(String(params[parseInt(walAddMatch[1], 10) - 1]));
+        if (!Number.isFinite(current) || !Number.isFinite(delta)) {
+          throw new Error(`Invalid wallet balance arithmetic on user #${user.id}`);
+        }
+        user.wallet_balance = (current + delta).toFixed(4);
+      } else if (walSetMatch) {
+        const nextVal = parseFloat(String(params[parseInt(walSetMatch[1], 10) - 1]));
+        if (!Number.isFinite(nextVal)) {
+          throw new Error(`Invalid non-numeric wallet_balance assignment on user #${user.id}`);
+        }
+        user.wallet_balance = nextVal.toFixed(4);
+      }
+
+      // Named SET field extraction (by exact placeholder index!)
+      const emailSetMatch = setLower.match(/\bemail\s*=\s*\$(\d+)/i);
+      if (emailSetMatch) {
+        const v = params[parseInt(emailSetMatch[1], 10) - 1];
+        if (v !== undefined && v !== null) user.email = String(v).toLowerCase().trim();
+      }
+      const phoneSetMatch = setLower.match(/\bphone\s*=\s*\$(\d+)/i);
+      if (phoneSetMatch) {
+        const v = params[parseInt(phoneSetMatch[1], 10) - 1];
+        user.phone = v ? String(v).trim() : null;
+      }
+      const usernameSetMatch = setLower.match(/\busername\s*=\s*\$(\d+)/i);
+      if (usernameSetMatch) {
+        const v = params[parseInt(usernameSetMatch[1], 10) - 1];
+        if (v !== undefined && v !== null) user.username = String(v).trim();
+      }
+      const refCodeSetMatch = setLower.match(/\breferral_code\s*=\s*\$(\d+)/i);
+      if (refCodeSetMatch) {
+        const v = params[parseInt(refCodeSetMatch[1], 10) - 1];
+        if (v !== undefined && v !== null) user.referral_code = String(v).trim();
+      }
+      const passHashSetMatch = setLower.match(/\bpassword_hash\s*=\s*\$(\d+)/i);
+      if (passHashSetMatch) {
+        user.password_hash = String(params[parseInt(passHashSetMatch[1], 10) - 1] || '');
+      }
+      if (setLower.includes("role = 'admin'")) {
+        user.role = 'admin';
+      } else {
+        const roleSetMatch = setLower.match(/\brole\s*=\s*\$(\d+)/i);
+        if (roleSetMatch) {
+          user.role = String(params[parseInt(roleSetMatch[1], 10) - 1] || 'user').toLowerCase();
+        }
+      }
+      if (setLower.includes("status = 'suspended'")) {
+        user.status = 'suspended';
+      } else if (setLower.includes("status = 'active'")) {
+        user.status = 'active';
+      } else {
+        const statusSetMatch = setLower.match(/\bstatus\s*=\s*\$(\d+)/i);
+        if (statusSetMatch) {
+          user.status = String(params[parseInt(statusSetMatch[1], 10) - 1] || 'active').toLowerCase();
+        }
+      }
+      const suspReasonMatch = setLower.match(/\bsuspension_reason\s*=\s*\$(\d+)/i);
+      if (suspReasonMatch) {
+        user.suspension_reason = String(params[parseInt(suspReasonMatch[1], 10) - 1] || '');
+      }
+      if (setLower.includes('suspended_at =')) {
+        user.suspended_at = new Date().toISOString();
+      }
+      const suspByMatch = setLower.match(/\bsuspended_by_admin_id\s*=\s*\$(\d+)/i);
+      if (suspByMatch) {
+        const v = Number(params[parseInt(suspByMatch[1], 10) - 1]);
+        user.suspended_by_admin_id = Number.isFinite(v) ? v : null;
+      }
+      if (setLower.includes('last_reminder_sent_at =')) {
+        user.last_reminder_sent_at = new Date().toISOString();
+      }
+
+      user.updated_at = new Date().toISOString();
+      try {
+        await syncDocToFirestore('users', String(user.id), user, { critical: true });
+      } catch (syncErr) {
+        Object.assign(user, prevSnapshot);
+        throw syncErr;
+      }
+      saveSnapshotToDisk();
+      return { rows: [user], rowCount: 1 };
     }
 
     if (lowerSql.startsWith('insert into users')) {
       const nextId = allocateId('users');
-      const colsMatch = lowerSql.match(/insert\s+into\s+users\s*\(([^)]+)\)/i);
+      const parsedCols = parseInsertColumnsAndValues(sql, params);
       let username = '';
       let email = '';
       let password_hash = '';
@@ -1147,20 +1470,21 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       let wallet_balance = '0.0000';
       let status = 'active';
 
-      if (colsMatch) {
-        const cols = colsMatch[1].split(',').map(c => c.trim().toLowerCase());
-        cols.forEach((col, idx) => {
-          const val = params[idx];
-          if (col === 'username') username = String(val || '').trim();
-          else if (col === 'email') email = String(val || '').toLowerCase().trim();
-          else if (col === 'phone') phone = val ? String(val).trim() : null;
-          else if (col === 'password_hash') password_hash = String(val || '');
-          else if (col === 'role') role = val ? String(val).trim().toLowerCase() : 'user';
-          else if (col === 'referral_code') referral_code = val ? String(val).trim() : referral_code;
-          else if (col === 'referred_by_id') referred_by_id = val && !isNaN(Number(val)) ? Number(val) : null;
-          else if (col === 'wallet_balance') wallet_balance = val !== undefined ? String(val) : '0.0000';
-          else if (col === 'status') status = val ? String(val).trim().toLowerCase() : 'active';
-        });
+      if (parsedCols) {
+        if (parsedCols.username !== undefined) username = String(parsedCols.username || '').trim();
+        if (parsedCols.email !== undefined) email = String(parsedCols.email || '').toLowerCase().trim();
+        if (parsedCols.phone !== undefined) phone = parsedCols.phone ? String(parsedCols.phone).trim() : null;
+        if (parsedCols.password_hash !== undefined) password_hash = String(parsedCols.password_hash || '');
+        if (parsedCols.role !== undefined) role = parsedCols.role ? String(parsedCols.role).trim().toLowerCase() : 'user';
+        if (parsedCols.referral_code !== undefined && parsedCols.referral_code) referral_code = String(parsedCols.referral_code).trim();
+        if (parsedCols.referred_by_id !== undefined && parsedCols.referred_by_id !== null) {
+          const refNum = Number(parsedCols.referred_by_id);
+          referred_by_id = Number.isFinite(refNum) && refNum > 0 ? refNum : null;
+        }
+        if (parsedCols.wallet_balance !== undefined) {
+          wallet_balance = safeMoney(parsedCols.wallet_balance).toFixed(4);
+        }
+        if (parsedCols.status !== undefined) status = parsedCols.status ? String(parsedCols.status).trim().toLowerCase() : 'active';
       } else {
         username = String(params[0] || '').trim();
         email = String(params[1] || '').toLowerCase().trim();
@@ -1203,7 +1527,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
     }
     if (lowerSql.startsWith('delete from users')) {
       const id = Number(params[0]);
-      const idx = store.users.findIndex(u => u.id === id);
+      const idx = store.users.findIndex(u => Number(u.id) === id);
       if (idx !== -1) {
         const [deleted] = store.users.splice(idx, 1);
         await deleteDocFromFirestore('users', String(id));
@@ -1264,12 +1588,27 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
   // 7. Services
   if (primaryTable === 'services' || (!primaryTable && lowerSql.includes('services') && !lowerSql.includes('service_categories') && !['orders', 'wallet_transactions'].includes(primaryTable))) {
     if (lowerSql.startsWith('select')) {
+      if (lowerSql.includes('group by platform')) {
+        const grouped = new Map<string, number>();
+        const activeOnly = lowerSql.includes("status = 'active'");
+        for (const s of store.services) {
+          if (activeOnly && String(s.status || '').toLowerCase() !== 'active') continue;
+          const plat = String(s.platform || 'other').toLowerCase();
+          grouped.set(plat, (grouped.get(plat) || 0) + 1);
+        }
+        const rows = Array.from(grouped.entries()).map(([platform, count]) => ({
+          platform,
+          count: String(count)
+        }));
+        return { rows, rowCount: rows.length };
+      }
+
       if (lowerSql.includes('count(*)')) {
         return { rows: [{ count: store.services.length, c: store.services.length, srv_count: store.services.length }], rowCount: 1 };
       }
       if (lowerSql.includes('where id = $1') || lowerSql.includes('where s.id = $1')) {
         const sId = Number(params[0]);
-        const s = store.services.find(item => item.id === sId);
+        const s = store.services.find(item => Number(item.id) === sId);
         return { rows: s ? [s] : [], rowCount: s ? 1 : 0 };
       }
       // Start with all services or active-only if requested
@@ -1281,7 +1620,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       // Provider filter
       if (lowerSql.includes('s.provider_id = $') || lowerSql.includes('provider_id = $')) {
         const provId = params.find(p => typeof p === 'number' || (typeof p === 'string' && /^\d+$/.test(p)));
-        if (provId) list = list.filter(s => s.provider_id === Number(provId));
+        if (provId) list = list.filter(s => Number(s.provider_id) === Number(provId));
       }
       // Platform filter
       if (lowerSql.includes('platform') && lowerSql.includes('lower(')) {
@@ -1312,10 +1651,10 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       }
 
       if (lowerSql.includes('provider_name') || lowerSql.includes('api_providers')) {
-        const providerMap = new Map(store.api_providers.map(p => [p.id, p.name]));
+        const providerMap = new Map(store.api_providers.map(p => [Number(p.id), p.name]));
         for (let i = 0; i < list.length; i++) {
           const s = list[i];
-          (s as any).provider_name = providerMap.get(s.provider_id) || 'Manual / None';
+          (s as any).provider_name = providerMap.get(Number(s.provider_id)) || 'Manual / None';
         }
       }
       return { rows: list, rowCount: list.length };
@@ -1352,11 +1691,43 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
     }
 
     if (lowerSql.startsWith('update services')) {
+      // Bulk exchange rate recalculation from settingsRoutes
+      if (lowerSql.includes('provider_rate_usd * $1')) {
+        const newUsdRate = parseFloat(String(params[0] || '0'));
+        if (Number.isFinite(newUsdRate) && newUsdRate > 0) {
+          const changedServices: Array<{ id: string; data: any }> = [];
+          const nowIso = new Date().toISOString();
+          for (const s of store.services) {
+            const usd = parseFloat(String(s.provider_rate_usd || '0'));
+            if (Number.isFinite(usd) && usd > 0) {
+              const markup = Number.isFinite(parseFloat(String(s.markup_percentage))) ? parseFloat(String(s.markup_percentage)) : 30;
+              const newProvRate = Number((usd * newUsdRate).toFixed(4));
+              const newRatePer1000 = Number((newProvRate * (1 + markup / 100)).toFixed(4));
+              if (s.provider_rate !== newProvRate || s.rate_per_1000 !== newRatePer1000) {
+                s.provider_rate = newProvRate;
+                s.rate_per_1000 = newRatePer1000;
+                s.updated_at = nowIso;
+                changedServices.push({ id: String(s.id), data: s });
+              }
+            }
+          }
+          if (changedServices.length > 0) {
+            const batchRes = await syncBatchToFirestore('services', changedServices);
+            if (!batchRes.success) {
+              throw new Error(batchRes.error || 'Failed to sync recalculated service rates to Firestore');
+            }
+            saveSnapshotToDisk();
+          }
+          return { rows: [], rowCount: changedServices.length };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+
       // Toggle status: UPDATE services SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2
       if (lowerSql.includes('status = $1') && lowerSql.includes('where id = $2')) {
         const newStat = String(params[0]);
         const sId = Number(params[1]);
-        const s = store.services.find(item => item.id === sId);
+        const s = store.services.find(item => Number(item.id) === sId);
         if (s) {
           s.status = newStat;
           s.updated_at = new Date().toISOString();
@@ -1369,7 +1740,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
 
       // Full edit update: WHERE id = $16
       const sId = Number(params[15] !== undefined ? params[15] : params[params.length - 1]);
-      const s = store.services.find(item => item.id === sId);
+      const s = store.services.find(item => Number(item.id) === sId);
       if (s) {
         if (params[0] !== null && params[0] !== undefined) s.name = String(params[0]);
         if (params[1] !== null && params[1] !== undefined) s.category_name = String(params[1]);
@@ -1396,7 +1767,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
 
     if (lowerSql.startsWith('delete from services')) {
       const sId = Number(params[0]);
-      const idx = store.services.findIndex(s => s.id === sId);
+      const idx = store.services.findIndex(s => Number(s.id) === sId);
       if (idx !== -1) {
         const [deleted] = store.services.splice(idx, 1);
         await deleteDocFromFirestore('services', String(sId));
@@ -1478,16 +1849,29 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         };
       }
 
+      if (lowerSql.includes('group by status')) {
+        const grouped = new Map<string, number>();
+        for (const o of store.orders) {
+          const st = String(o.status || 'pending').toLowerCase();
+          grouped.set(st, (grouped.get(st) || 0) + 1);
+        }
+        const rows = Array.from(grouped.entries()).map(([status, count]) => ({
+          status,
+          count: String(count)
+        }));
+        return { rows, rowCount: rows.length };
+      }
+
       if (lowerSql.includes('count(*)')) {
         return { rows: [{ count: store.orders.length, c: store.orders.length }], rowCount: 1 };
       }
 
       if (lowerSql.includes('where id = $1') || lowerSql.includes('where o.id = $1')) {
-        const ord = store.orders.find(o => o.id === Number(params[0]));
+        const ord = store.orders.find(o => Number(o.id) === Number(params[0]));
         if (!ord) return { rows: [], rowCount: 0 };
-        const u = store.users.find(user => user.id === ord.user_id);
-        const prov = store.api_providers.find(p => p.id === ord.provider_id);
-        const s = store.services.find(srv => srv.id === ord.service_id);
+        const u = store.users.find(user => Number(user.id) === Number(ord.user_id));
+        const prov = store.api_providers.find(p => Number(p.id) === Number(ord.provider_id));
+        const s = store.services.find(srv => Number(srv.id) === Number(ord.service_id));
         const enrichedOrd = {
           ...ord,
           username: u?.username || 'Anonymous',
@@ -1507,7 +1891,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         if (uIdMatch) {
           const uId = Number(params[parseInt(uIdMatch[1], 10) - 1]);
           if (!isNaN(uId)) {
-            list = list.filter(o => o.user_id === uId);
+            list = list.filter(o => Number(o.user_id) === uId);
           }
         }
       }
@@ -1523,9 +1907,14 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         }
       }
 
-      // Handle status filter:
-      if (lowerSql.includes('status in (')) {
-        list = list.filter(o => ['pending', 'processing', 'in_progress'].includes(String(o.status || '').toLowerCase()));
+      // Handle status filter (supports dynamic IN ('a', 'b') lists & single status comparisons):
+      const statusInMatch = lowerSql.match(/status\s+in\s*\(([^)]+)\)/i);
+      if (statusInMatch) {
+        const allowedStatuses = statusInMatch[1]
+          .split(',')
+          .map(s => s.trim().replace(/^'+|'+$/g, '').toLowerCase())
+          .filter(Boolean);
+        list = list.filter(o => allowedStatuses.includes(String(o.status || '').toLowerCase()));
       } else if (lowerSql.includes('status) = $') || lowerSql.includes('status = $')) {
         const stMatch = lowerSql.match(/(?:lower\(o\.)?status\)?\s*=\s*\$(\d+)/i);
         if (stMatch) {
@@ -1534,6 +1923,26 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
             list = list.filter(o => String(o.status || '').toLowerCase() === stVal);
           }
         }
+      }
+
+      // Handle refund watchdog filter: charge > 0 and NOT EXISTS matching REFUND wallet_transaction
+      if (lowerSql.includes('cast(o.charge as numeric) > 0')) {
+        list = list.filter(o => safeMoney(o.charge) > 0);
+      }
+      if (lowerSql.includes('not exists') && lowerSql.includes("type = 'refund'")) {
+        const refundedOrderIds = new Set(
+          store.wallet_transactions
+            .filter(w =>
+              String(w.reference_type || '').toLowerCase() === 'order' &&
+              w.reference_id &&
+              (
+                String(w.type || '').toUpperCase() === 'REFUND' ||
+                (String(w.type || '').toUpperCase() === 'ORDER_PAYMENT' && safeMoney(w.amount) > 0)
+              )
+            )
+            .map(w => String(w.reference_id).trim())
+        );
+        list = list.filter(o => !refundedOrderIds.has(String(o.id)));
       }
 
       // Handle platform filter:
@@ -1553,22 +1962,24 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         const q = searchParam.slice(1, -1).toLowerCase().trim();
         if (q) {
           list = list.filter(o => {
-            const u = store.users.find(user => user.id === o.user_id);
+            const u = store.users.find(user => Number(user.id) === Number(o.user_id));
             return String(o.id).includes(q) ||
               String(o.service_name || '').toLowerCase().includes(q) ||
               String(o.link || '').toLowerCase().includes(q) ||
               String(o.provider_order_id || '').toLowerCase().includes(q) ||
-              (u && (u.username.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)));
+              (u && (String(u.username || '').toLowerCase().includes(q) || String(u.email || '').toLowerCase().includes(q)));
           });
         }
       }
 
-      list.sort((a, b) => (b.id || 0) - (a.id || 0));
+      list.sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
 
-      const enrichedList = list.slice(0, 300).map(o => {
-        const u = store.users.find(user => user.id === o.user_id);
-        const prov = store.api_providers.find(p => p.id === o.provider_id);
-        const s = store.services.find(srv => srv.id === o.service_id);
+      const limitMatch = lowerSql.match(/\blimit\s+(\d+)/i);
+      const maxRows = limitMatch ? Math.min(300, parseInt(limitMatch[1], 10)) : 300;
+      const enrichedList = list.slice(0, maxRows).map(o => {
+        const u = store.users.find(user => Number(user.id) === Number(o.user_id));
+        const prov = store.api_providers.find(p => Number(p.id) === Number(o.provider_id));
+        const s = store.services.find(srv => Number(srv.id) === Number(o.service_id));
         return {
           ...o,
           username: u?.username || 'Anonymous',
@@ -1592,11 +2003,11 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         platform: String(params[3] || ''),
         link: String(params[4] || ''),
         quantity: Number(params[5] || 0),
-        charge: String(params[6] || '0.0000'),
-        provider_cost: String(params[7] || '0.0000'),
-        provider_cost_usd: String(params[8] || '0.0000'),
+        charge: safeMoney(params[6]).toFixed(4),
+        provider_cost: safeMoney(params[7]).toFixed(4),
+        provider_cost_usd: safeMoney(params[8]).toFixed(4),
         exchange_rate_used: String(params[9] || '88.0'),
-        profit: String(params[10] || '0.0000'),
+        profit: safeMoney(params[10]).toFixed(4),
         currency: 'INR',
         provider_id: params[11] ? Number(params[11]) : 1,
         provider_status: 'pending',
@@ -1633,7 +2044,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
         }
       }
 
-      const ord = store.orders.find(o => o.id === id);
+      const ord = store.orders.find(o => Number(o.id) === id);
       if (ord) {
         const prevSnapshot = { ...ord };
         // 1. provider_order_id
@@ -1727,68 +2138,59 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
   }
 
   // 9. Wallet Transactions
-  if (lowerSql.includes('wallet_transactions')) {
+  if (primaryTable === 'wallet_transactions' || (!primaryTable && lowerSql.includes('wallet_transactions'))) {
     if (lowerSql.startsWith('select')) {
-      if (lowerSql.includes('where user_id = $1')) {
-        const uId = Number(params[0]);
-        const list = store.wallet_transactions.filter(w => w.user_id === uId).sort((a, b) => (b.id || 0) - (a.id || 0));
+      if (lowerSql.includes('reference_type =') && lowerSql.includes('reference_id = $1') && lowerSql.includes('type =')) {
+        const refId = String(params[0] ?? '').trim();
+        const refTypeMatch = lowerSql.match(/reference_type\s*=\s*'([^']+)'/i);
+        const typeMatch = lowerSql.match(/\btype\s*=\s*'([^']+)'/i);
+        const targetRefType = refTypeMatch ? refTypeMatch[1].toLowerCase() : 'order';
+        const targetType = typeMatch ? typeMatch[1].toUpperCase() : 'REFUND';
+        const includesLegacyPositive = lowerSql.includes("order_payment") && lowerSql.includes("> 0");
+        const list = store.wallet_transactions.filter(w => {
+          if (String(w.reference_type || '').toLowerCase() !== targetRefType) return false;
+          if (String(w.reference_id || '').trim() !== refId) return false;
+          const t = String(w.type || '').toUpperCase();
+          if (t === targetType) return true;
+          if (includesLegacyPositive && t === 'ORDER_PAYMENT' && safeMoney(w.amount) > 0) return true;
+          return false;
+        });
         return { rows: list, rowCount: list.length };
       }
-      const list = [...store.wallet_transactions].sort((a, b) => (b.id || 0) - (a.id || 0)).slice(0, 150);
+      if (lowerSql.includes('where user_id = $1')) {
+        const uId = Number(params[0]);
+        const list = store.wallet_transactions.filter(w => Number(w.user_id) === uId).sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+        return { rows: list, rowCount: list.length };
+      }
+      const list = [...store.wallet_transactions].sort((a, b) => Number(b.id || 0) - Number(a.id || 0)).slice(0, 150);
       return { rows: list, rowCount: list.length };
     }
 
     if (lowerSql.startsWith('insert into wallet_transactions')) {
       const nextId = allocateId('wallet_transactions');
-      
-      let txType = 'ORDER_PAYMENT';
-      if (lowerSql.includes('deposit_approved')) txType = 'DEPOSIT_APPROVED';
-      else if (lowerSql.includes('admin_adjustment')) txType = 'ADMIN_ADJUSTMENT';
-      else if (lowerSql.includes('referral_bonus')) txType = 'REFERRAL_BONUS';
-      else if (lowerSql.includes('order_refund')) txType = 'ORDER_REFUND';
-      else if (lowerSql.includes('order_payment')) txType = 'ORDER_PAYMENT';
-      else if (params[1] && typeof params[1] === 'string' && isNaN(Number(params[1]))) txType = String(params[1]);
+      const parsedCols = parseInsertColumnsAndValues(sql, params);
 
-      let refType = 'system';
-      if (lowerSql.includes('payment_request')) refType = 'payment_request';
-      else if (lowerSql.includes('manual_adjustment')) refType = 'manual_adjustment';
-      else if (lowerSql.includes('referral_milestone') || lowerSql.includes('referral_reward')) refType = 'referral_milestone';
-      else if (lowerSql.includes('order_refund')) refType = 'order_refund';
-      else if (lowerSql.includes("'order'") || lowerSql.includes('"order"')) refType = 'order';
-
-      let txAmount = '0.0000';
-      let balBefore = '0.0000';
-      let balAfter = '0.0000';
-      let refId: string | null = null;
-      let txDesc = '';
-      let admId: number | null = null;
-
-      if (params[1] !== undefined && (typeof params[1] === 'number' || !isNaN(Number(params[1])))) {
-        txAmount = Number(params[1]).toFixed(4);
-        balBefore = Number(params[2] || 0).toFixed(4);
-        balAfter = Number(params[3] || 0).toFixed(4);
-        refId = params[4] !== undefined && params[4] !== null ? String(params[4]) : null;
-        txDesc = String(params[5] || '');
-        admId = params[6] ? Number(params[6]) : null;
-      } else {
-        if (params[1]) txType = String(params[1]);
-        txAmount = Number(params[2] || 0).toFixed(4);
-        balBefore = Number(params[3] || 0).toFixed(4);
-        balAfter = Number(params[4] || 0).toFixed(4);
-        if (params[6]) refType = String(params[6]);
-        refId = params[7] !== undefined && params[7] !== null ? String(params[7]) : null;
-        txDesc = String(params[8] || '');
-        admId = params[9] ? Number(params[9]) : null;
-      }
+      const userId = parsedCols ? Number(parsedCols.user_id) : Number(params[0]);
+      const txType = parsedCols?.type ? String(parsedCols.type) : (params[1] && typeof params[1] === 'string' && isNaN(Number(params[1])) ? String(params[1]) : 'ORDER_PAYMENT');
+      const txAmountNum = parsedCols ? safeMoney(parsedCols.amount) : safeMoney(params[1]);
+      const balBeforeNum = parsedCols ? safeMoney(parsedCols.balance_before) : safeMoney(params[2]);
+      const balAfterNum = parsedCols ? safeMoney(parsedCols.balance_after) : safeMoney(params[3]);
+      const refType = parsedCols?.reference_type ? String(parsedCols.reference_type) : 'system';
+      const refId = parsedCols && parsedCols.reference_id !== undefined && parsedCols.reference_id !== null
+        ? String(parsedCols.reference_id)
+        : (params[4] !== undefined && params[4] !== null ? String(params[4]) : null);
+      const txDesc = parsedCols ? String(parsedCols.description || '') : String(params[5] || '');
+      const admIdRaw = parsedCols ? parsedCols.admin_id : params[6];
+      const admId = admIdRaw !== undefined && admIdRaw !== null && Number.isFinite(Number(admIdRaw)) ? Number(admIdRaw) : null;
 
       const txDoc = {
         id: nextId,
-        user_id: Number(params[0]),
+        user_id: userId,
         type: txType,
-        amount: txAmount,
-        balance_before: balBefore,
-        balance_after: balAfter,
-        currency: 'INR',
+        amount: txAmountNum.toFixed(4),
+        balance_before: balBeforeNum.toFixed(4),
+        balance_after: balAfterNum.toFixed(4),
+        currency: String(parsedCols?.currency || 'INR'),
         reference_type: refType,
         reference_id: refId,
         description: txDesc,
@@ -1809,13 +2211,30 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
   }
 
   // 10. Payment Requests
-  if (lowerSql.includes('payment_requests')) {
+  if (primaryTable === 'payment_requests' || (!primaryTable && lowerSql.includes('payment_requests'))) {
     if (lowerSql.startsWith('select')) {
+      if (lowerSql.includes('group by status')) {
+        const grouped = new Map<string, { count: number; total: number }>();
+        for (const p of store.payment_requests) {
+          const st = String(p.status || 'pending').toLowerCase();
+          const cur = grouped.get(st) || { count: 0, total: 0 };
+          cur.count++;
+          cur.total += safeMoney(p.amount);
+          grouped.set(st, cur);
+        }
+        const rows = Array.from(grouped.entries()).map(([status, agg]) => ({
+          status,
+          count: String(agg.count),
+          total: agg.total.toFixed(4)
+        }));
+        return { rows, rowCount: rows.length };
+      }
+
       if (lowerSql.includes('pending_deposits_count') || lowerSql.includes('count(*)')) {
         const pending = store.payment_requests.filter(p => p.status === 'pending');
         const approved = store.payment_requests.filter(p => p.status === 'approved');
-        const pendingAmt = pending.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
-        const approvedAmt = approved.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
+        const pendingAmt = pending.reduce((sum, p) => sum + safeMoney(p.amount), 0);
+        const approvedAmt = approved.reduce((sum, p) => sum + safeMoney(p.amount), 0);
         return {
           rows: [{
             total_payment_requests: store.payment_requests.length,
@@ -1830,7 +2249,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
 
       if (lowerSql.includes('where id = $1') || lowerSql.includes('where id = $2')) {
         const id = Number(params[0] !== undefined ? params[0] : params[1]);
-        const found = store.payment_requests.find(p => p.id === id);
+        const found = store.payment_requests.find(p => Number(p.id) === id);
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
 
@@ -1842,7 +2261,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
 
       if (lowerSql.includes('where user_id = $1')) {
         const uId = Number(params[0]);
-        const list = store.payment_requests.filter(p => p.user_id === uId).sort((a, b) => (b.id || 0) - (a.id || 0));
+        const list = store.payment_requests.filter(p => Number(p.user_id) === uId).sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
         return { rows: list, rowCount: list.length };
       }
 
@@ -1867,30 +2286,30 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       if (lowerSql.includes('join users') || lowerSql.includes('u.username') || lowerSql.includes('current_user_balance')) {
         const userMap = new Map<number, any>();
         for (const u of store.users) {
-          userMap.set(u.id, u);
+          userMap.set(Number(u.id), u);
         }
 
         const rows = prs.map(p => {
-          const u = userMap.get(p.user_id);
+          const u = userMap.get(Number(p.user_id));
           return {
             ...p,
             username: u?.username || 'user',
             email: u?.email || '',
-            current_user_balance: u?.wallet_balance || '0.0000'
+            current_user_balance: u ? safeMoney(u.wallet_balance).toFixed(4) : '0.0000'
           };
         });
 
         rows.sort((a, b) => {
           if (lowerSql.includes('order by p.id asc')) {
-            return (a.id || 0) - (b.id || 0);
+            return Number(a.id || 0) - Number(b.id || 0);
           }
-          return (b.id || 0) - (a.id || 0);
+          return Number(b.id || 0) - Number(a.id || 0);
         });
 
         return { rows, rowCount: rows.length };
       }
 
-      prs.sort((a, b) => (b.id || 0) - (a.id || 0));
+      prs.sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
       return { rows: prs, rowCount: prs.length };
     }
 
@@ -1899,7 +2318,7 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       const payDoc = {
         id: nextId,
         user_id: Number(params[0]),
-        amount: String(params[1] || '0.0000'),
+        amount: safeMoney(params[1]).toFixed(4),
         currency: 'INR',
         payment_method: String(params[2] || 'UPI'),
         utr_number: String(params[3] || ''),
@@ -1924,29 +2343,47 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
     }
 
     if (lowerSql.startsWith('update payment_requests')) {
-      const id = Number(params[params.length - 1]);
-      const pay = store.payment_requests.find(p => p.id === id);
-      if (pay) {
-        const prevSnapshot = { ...pay };
-        if (lowerSql.includes('approved')) {
-          pay.status = 'approved';
-          pay.approved_by_admin_id = params[0] ? Number(params[0]) : 1;
-          pay.approved_at = new Date().toISOString();
-        } else if (lowerSql.includes('rejected')) {
-          pay.status = 'rejected';
-          pay.rejection_reason = String(params[0] || 'Rejected by administrator');
-          pay.approved_by_admin_id = params[1] ? Number(params[1]) : 1;
-        }
-        pay.updated_at = new Date().toISOString();
-        try {
-          await syncDocToFirestore('payment_requests', String(id), pay, { critical: true });
-        } catch (syncErr) {
-          Object.assign(pay, prevSnapshot);
-          throw syncErr;
-        }
-        saveSnapshotToDisk();
-        return { rows: [pay], rowCount: 1 };
+      const whereMatch = lowerSql.match(/where[\s\S]*\bid\s*=\s*\$(\d+)/i);
+      const id = whereMatch
+        ? Number(params[parseInt(whereMatch[1], 10) - 1])
+        : Number(params[params.length - 1]);
+      const pay = Number.isFinite(id) ? store.payment_requests.find(p => Number(p.id) === id) : undefined;
+      if (!pay) {
+        return { rows: [], rowCount: 0 };
       }
+
+      const prevSnapshot = { ...pay };
+      const approvedByMatch = lowerSql.match(/approved_by_admin_id\s*=\s*\$(\d+)/i);
+      const adminIdVal = approvedByMatch ? Number(params[parseInt(approvedByMatch[1], 10) - 1]) : NaN;
+      const safeAdminId = Number.isFinite(adminIdVal) && adminIdVal > 0 ? adminIdVal : null;
+
+      if (lowerSql.includes("status = 'approved'")) {
+        pay.status = 'approved';
+        pay.approved_by_admin_id = safeAdminId;
+        pay.approved_at = new Date().toISOString();
+      } else if (lowerSql.includes("status = 'rejected'")) {
+        pay.status = 'rejected';
+        const reasonParamMatch = lowerSql.match(/rejection_reason\s*=\s*\$(\d+)/i);
+        const reasonLitMatch = sql.match(/rejection_reason\s*=\s*'([^']+)'/i);
+        if (reasonParamMatch) {
+          pay.rejection_reason = String(params[parseInt(reasonParamMatch[1], 10) - 1] || 'Rejected by administrator');
+        } else if (reasonLitMatch) {
+          pay.rejection_reason = reasonLitMatch[1];
+        } else {
+          pay.rejection_reason = 'Rejected by administrator';
+        }
+        pay.approved_by_admin_id = safeAdminId;
+      }
+
+      pay.updated_at = new Date().toISOString();
+      try {
+        await syncDocToFirestore('payment_requests', String(id), pay, { critical: true });
+      } catch (syncErr) {
+        Object.assign(pay, prevSnapshot);
+        throw syncErr;
+      }
+      saveSnapshotToDisk();
+      return { rows: [pay], rowCount: 1 };
     }
   }
 
@@ -2227,11 +2664,24 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
   }
 
   // 13. Referral Rewards
-  if (lowerSql.includes('referral_rewards')) {
+  if (primaryTable === 'referral_rewards' || (!primaryTable && lowerSql.includes('referral_rewards'))) {
     if (lowerSql.startsWith('select')) {
+      if (lowerSql.includes('total_rewards_count') || lowerSql.includes('total_bonus_disbursed')) {
+        const totalBonus = store.referral_rewards.reduce((s, r) => s + safeMoney(r.bonus_amount), 0);
+        return {
+          rows: [{
+            total_rewards_count: String(store.referral_rewards.length),
+            total_bonus_disbursed: totalBonus.toFixed(4)
+          }],
+          rowCount: 1
+        };
+      }
       if (lowerSql.includes('count(id) as awarded') || lowerSql.includes('count(*)')) {
         const referrerId = Number(params[0] || 0);
-        const awarded = store.referral_rewards.filter(r => Number(r.referrer_id) === referrerId && r.status === 'awarded').length;
+        const awarded = store.referral_rewards.filter(r =>
+          Number(r.referrer_id) === referrerId &&
+          ['awarded', 'credited'].includes(String(r.status || 'credited').toLowerCase())
+        ).length;
         return { rows: [{ awarded, count: awarded }], rowCount: 1 };
       }
       if (lowerSql.includes('where referred_user_id = $1')) {
@@ -2243,9 +2693,12 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
       const list = store.referral_rewards
         .filter(r => !referrerId || Number(r.referrer_id) === referrerId)
         .map(r => {
+          const refUser = store.users.find(usr => Number(usr.id) === Number(r.referrer_id));
           const u = store.users.find(usr => Number(usr.id) === Number(r.referred_user_id));
           return {
             ...r,
+            referrer_username: refUser?.username || 'Referrer',
+            referrer_email: refUser?.email || '',
             referred_username: u?.username || 'User',
             referred_email: u?.email || 'user@sociarax.com'
           };
@@ -2255,18 +2708,26 @@ async function executeFirestoreQueryInternal(text: string, params: any[] = []): 
     }
     if (lowerSql.startsWith('insert into referral_rewards')) {
       const nextId = allocateId('referral_rewards');
+      const parsedCols = parseInsertColumnsAndValues(sql, params);
       const rewardDoc = {
         id: nextId,
-        referrer_id: Number(params[0]),
-        referred_user_id: Number(params[1]),
-        bonus_amount: String(params[2] || '0.0000'),
-        currency: String(params[3] || 'INR'),
-        status: String(params[4] || 'awarded'),
-        triggered_by: String(params[5] || 'registration'),
+        referrer_id: parsedCols ? Number(parsedCols.referrer_id) : Number(params[0]),
+        referred_user_id: parsedCols ? Number(parsedCols.referred_user_id) : Number(params[1]),
+        bonus_amount: safeMoney(parsedCols ? parsedCols.bonus_amount : params[2]).toFixed(4),
+        currency: String(parsedCols?.currency || 'INR'),
+        status: String(parsedCols?.status || 'credited'),
+        deposit_id: parsedCols?.deposit_id !== undefined && parsedCols?.deposit_id !== null ? Number(parsedCols.deposit_id) : null,
+        notes: parsedCols?.notes ? String(parsedCols.notes) : '',
         created_at: new Date().toISOString()
       };
       store.referral_rewards.unshift(rewardDoc);
-      await syncDocToFirestore('referral_rewards', String(nextId), rewardDoc, { critical: true });
+      try {
+        await syncDocToFirestore('referral_rewards', String(nextId), rewardDoc, { critical: true });
+      } catch (syncErr) {
+        const rIdx = store.referral_rewards.indexOf(rewardDoc);
+        if (rIdx !== -1) store.referral_rewards.splice(rIdx, 1);
+        throw syncErr;
+      }
       saveSnapshotToDisk();
       return { rows: [rewardDoc], rowCount: 1 };
     }

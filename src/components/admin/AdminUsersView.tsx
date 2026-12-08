@@ -188,7 +188,7 @@ export const AdminUsersView: React.FC = () => {
                   <td className="py-3.5 px-4 text-right">
                     <div className="inline-flex items-center gap-2">
                       <button
-                        onClick={() => { setAdjustingUser(user); setAdjustAmount(''); }}
+                        onClick={() => { setAdjustingUser(user); setAdjustAmount(''); setAdjustNotice(null); }}
                         className="px-2.5 py-1.5 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
                       >
                         Adjust Balance
@@ -237,6 +237,13 @@ export const AdminUsersView: React.FC = () => {
             <p className="text-xs text-slate-400 mb-4">
               Current balance: <strong className="text-emerald-400 font-mono">{formatCurrency(adjustingUser.walletBalance)}</strong>
             </p>
+
+            {adjustNotice?.type === 'error' && (
+              <div className="mb-4 p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{adjustNotice.message}</span>
+              </div>
+            )}
 
             <form onSubmit={handleWalletAdjustSubmit} className="space-y-4">
               <div>

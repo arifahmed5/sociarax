@@ -12,6 +12,9 @@ import {
 } from '../db';
 import { getDataStore, archiveOrdersOlderThan } from '../firestore/firestoreSqlBridge';
 import { getFirestoreInstance } from '../firebaseAdmin';
+import rawFirebaseConfig from '../../../firebase-applet-config.json';
+
+const firebaseConfig = (rawFirebaseConfig as any)?.default || rawFirebaseConfig;
 
 export const databaseRouter = Router();
 
@@ -66,8 +69,8 @@ databaseRouter.get('/status', requireAdminAuth, async (req: Request, res: Respon
       },
       firestore: {
         status: 'active',
-        databaseId: 'sociarax-cloud-firestore',
-        projectId: 'sociarax-enterprise-platform',
+        databaseId: firebaseConfig.firestoreDatabaseId || process.env.FIRESTORE_DATABASE_ID || '(default)',
+        projectId: firebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0306783571',
         rulesDeployed: true
       },
       counts: {

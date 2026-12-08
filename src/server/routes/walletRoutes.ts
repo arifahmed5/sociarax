@@ -407,6 +407,11 @@ walletRouter.post(['/admin/:id/approve', '/:id/approve'], requireAdminAuth, wall
     }
 
     const depositAmount = parseFloat(payment.amount);
+    if (!Number.isFinite(depositAmount) || depositAmount <= 0) {
+      await client.query('ROLLBACK');
+      res.status(400).json({ success: false, error: 'Invalid deposit amount on payment request.' });
+      return;
+    }
 
     // 2. Lock user row and fetch balance
     const userRes = await client.query(
@@ -422,48 +427,89 @@ walletRouter.post(['/admin/:id/approve', '/:id/approve'], requireAdminAuth, wall
 
     const user = userRes.rows[0];
     const balanceBefore = parseFloat(user.wallet_balance);
+    if (!Number.isFinite(balanceBefore)) {
+      await client.query('ROLLBACK');
+      res.status(422).json({ success: false, error: 'Corrupted user wallet balance detected. Approval aborted for safety.' });
+      return;
+    }
     const balanceAfter = parseFloat((balanceBefore + depositAmount).toFixed(4));
+    const adminActorId = Number.isFinite(Number(admin?.id)) ? Number(admin.id) : null;
 
-    // 3. Update User Wallet
-    await client.query(
-      'UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-      [balanceAfter, user.id]
-    );
+    let walletUpdated = false;
+    let paymentUpdated = false;
 
-    // 4. Update Payment Request status
-    await client.query(`
-      UPDATE payment_requests 
-      SET 
-        status = 'approved',
-        approved_by_admin_id = $1,
-        approved_at = CURRENT_TIMESTAMP,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = $2
-    `, [admin.id, paymentId]);
+    try {
+      // 3. Update User Wallet
+      const walletUpdRes = await client.query(
+        'UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+        [balanceAfter, user.id]
+      );
+      if (!walletUpdRes.rowCount || walletUpdRes.rowCount !== 1) {
+        throw new Error('Failed to update customer wallet balance');
+      }
+      walletUpdated = true;
 
-    // 5. Create Wallet Transaction Ledger Entry
-    await client.query(`
-      INSERT INTO wallet_transactions (
-        user_id, type, amount, balance_before, balance_after, currency,
-        reference_type, reference_id, description, admin_id
-      )
-      VALUES ($1, 'DEPOSIT_APPROVED', $2, $3, $4, 'INR', 'payment_request', $5, $6, $7)
-    `, [
-      user.id,
-      depositAmount,
-      balanceBefore,
-      balanceAfter,
-      String(paymentId),
-      `Deposit Approved - ${payment.payment_method} (UTR: ${payment.utr_number})`,
-      admin.id
-    ]);
+      // 4. Update Payment Request status
+      const payUpdRes = await client.query(`
+        UPDATE payment_requests 
+        SET 
+          status = 'approved',
+          approved_by_admin_id = $1,
+          approved_at = CURRENT_TIMESTAMP,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+      `, [adminActorId, paymentId]);
+      if (!payUpdRes.rowCount || payUpdRes.rowCount !== 1) {
+        throw new Error('Failed to update payment request status');
+      }
+      paymentUpdated = true;
+
+      // 5. Create Wallet Transaction Ledger Entry
+      const txInsRes = await client.query(`
+        INSERT INTO wallet_transactions (
+          user_id, type, amount, balance_before, balance_after, currency,
+          reference_type, reference_id, description, admin_id
+        )
+        VALUES ($1, 'DEPOSIT_APPROVED', $2, $3, $4, 'INR', 'payment_request', $5, $6, $7)
+      `, [
+        user.id,
+        depositAmount,
+        balanceBefore,
+        balanceAfter,
+        String(paymentId),
+        `Deposit Approved - ${payment.payment_method} (UTR: ${payment.utr_number})`,
+        adminActorId
+      ]);
+      if (!txInsRes.rowCount || txInsRes.rowCount !== 1) {
+        throw new Error('Failed to record wallet transaction ledger entry');
+      }
+    } catch (innerErr: any) {
+      const innerMsg = String(innerErr?.message || innerErr || '');
+      const isQuotaInner = innerMsg.includes('RESOURCE_EXHAUSTED') || innerMsg.includes('Quota');
+      // Compensate immediately for backends without multi-statement rollback
+      if (!isQuotaInner) {
+        if (paymentUpdated) {
+          await client.query(
+            "UPDATE payment_requests SET status = 'pending', approved_by_admin_id = $1, approved_at = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3",
+            [null, null, paymentId]
+          ).catch(() => {});
+        }
+        if (walletUpdated) {
+          await client.query(
+            'UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+            [balanceBefore, user.id]
+          ).catch(() => {});
+        }
+      }
+      throw innerErr;
+    }
 
     // 6. Referral Reward Processing: Check if this user was referred and this is their first qualifying deposit
     try {
       const userRefCheck = await client.query('SELECT referred_by_id FROM users WHERE id = $1', [user.id]);
       const referrerId = userRefCheck.rows[0]?.referred_by_id;
 
-      if (referrerId && referrerId !== user.id) {
+      if (referrerId && Number(referrerId) !== Number(user.id)) {
         // Check if referral reward was already given for this user (globally or for this referrer)
         const existingReward = await client.query(
           'SELECT id FROM referral_rewards WHERE referred_user_id = $1',
@@ -494,45 +540,47 @@ walletRouter.post(['/admin/:id/approve', '/:id/approve'], requireAdminAuth, wall
             if (referrerRes.rowCount && referrerRes.rowCount > 0) {
               const referrer = referrerRes.rows[0];
               const refBalBefore = parseFloat(referrer.wallet_balance);
-              const refBalAfter = parseFloat((refBalBefore + bonusAmt).toFixed(4));
+              if (Number.isFinite(refBalBefore)) {
+                const refBalAfter = parseFloat((refBalBefore + bonusAmt).toFixed(4));
 
-              await client.query(
-                'UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-                [refBalAfter, referrerId]
-              );
+                await client.query(
+                  'UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+                  [refBalAfter, referrerId]
+                );
 
-              // Record referral reward
-              await client.query(`
-                INSERT INTO referral_rewards (
-                  referrer_id, referred_user_id, bonus_amount, currency, status, deposit_id, notes
-                )
-                VALUES ($1, $2, $3, 'INR', 'credited', $4, $5)
-              `, [
-                referrerId,
-                user.id,
-                bonusAmt,
-                paymentId,
-                `SociaraX Referral Bonus for inviting @${user.username} (Deposit: ₹${depositAmount})`
-              ]);
+                // Record referral reward
+                await client.query(`
+                  INSERT INTO referral_rewards (
+                    referrer_id, referred_user_id, bonus_amount, currency, status, deposit_id, notes
+                  )
+                  VALUES ($1, $2, $3, 'INR', 'credited', $4, $5)
+                `, [
+                  referrerId,
+                  user.id,
+                  bonusAmt,
+                  paymentId,
+                  `SociaraX Referral Bonus for inviting @${user.username} (Deposit: ₹${depositAmount})`
+                ]);
 
-              // Record wallet transaction for referrer with clean SociaraX naming
-              await client.query(`
-                INSERT INTO wallet_transactions (
-                  user_id, type, amount, balance_before, balance_after, currency,
-                  reference_type, reference_id, description, admin_id
-                )
-                VALUES ($1, 'REFERRAL_BONUS', $2, $3, $4, 'INR', 'referral_reward', $5, $6, $7)
-              `, [
-                referrerId,
-                bonusAmt,
-                refBalBefore,
-                refBalAfter,
-                String(paymentId),
-                `SociaraX Reward: ₹${bonusAmt} bonus credited for inviting @${user.username}!`,
-                admin.id
-              ]);
+                // Record wallet transaction for referrer with clean SociaraX naming
+                await client.query(`
+                  INSERT INTO wallet_transactions (
+                    user_id, type, amount, balance_before, balance_after, currency,
+                    reference_type, reference_id, description, admin_id
+                  )
+                  VALUES ($1, 'REFERRAL_BONUS', $2, $3, $4, 'INR', 'referral_reward', $5, $6, $7)
+                `, [
+                  referrerId,
+                  bonusAmt,
+                  refBalBefore,
+                  refBalAfter,
+                  String(paymentId),
+                  `SociaraX Reward: ₹${bonusAmt} bonus credited for inviting @${user.username}!`,
+                  adminActorId
+                ]);
 
-              console.log(`[REFERRAL SYSTEM] Successfully credited ₹${bonusAmt} referral reward to user #${referrerId} (${referrer.username}) for user #${user.id}'s deposit`);
+                console.log(`[REFERRAL SYSTEM] Successfully credited ₹${bonusAmt} referral reward to user #${referrerId} (${referrer.username}) for user #${user.id}'s deposit`);
+              }
             }
           }
         }
@@ -547,11 +595,20 @@ walletRouter.post(['/admin/:id/approve', '/:id/approve'], requireAdminAuth, wall
       success: true,
       message: `Successfully approved ₹${depositAmount.toFixed(2)} deposit for ${user.username}. New balance: ₹${balanceAfter.toFixed(2)}`,
       paymentId,
+      userId: user.id,
       newBalance: balanceAfter
     });
   } catch (err: any) {
-    await client.query('ROLLBACK');
-    console.error('[PAYMENT APPROVAL ERROR]:', err);
+    await client.query('ROLLBACK').catch(() => {});
+    const errMsg = String(err?.message || err || '');
+    console.error('[PAYMENT APPROVAL ERROR]:', errMsg);
+    if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('Quota')) {
+      res.status(503).json({
+        success: false,
+        error: 'Firestore daily free-tier quota exceeded. Quota resets automatically at midnight Pacific Time.'
+      });
+      return;
+    }
     res.status(500).json({ success: false, error: 'Failed to approve payment' });
   } finally {
     client.release();
@@ -600,6 +657,7 @@ const handleRejectPayment = async (req: Request, res: Response): Promise<void> =
 
     const cleanReason = String(reason || '').trim();
     const isFraud = cleanReason.toLowerCase() === 'fraud / scam' || cleanReason.toLowerCase() === 'fraud/scam';
+    const adminActorId = Number.isFinite(Number(admin?.id)) ? Number(admin.id) : null;
 
     // 1. NORMAL REJECTION (Existing behavior preserved):
     // Normal payment rejection reasons must continue working exactly as before.
@@ -612,7 +670,7 @@ const handleRejectPayment = async (req: Request, res: Response): Promise<void> =
           approved_by_admin_id = $2,
           updated_at = CURRENT_TIMESTAMP
         WHERE id = $3
-      `, [cleanReason, admin.id, paymentId]);
+      `, [cleanReason, adminActorId, paymentId]);
 
       res.json({
         success: true,
@@ -634,7 +692,7 @@ const handleRejectPayment = async (req: Request, res: Response): Promise<void> =
         approved_by_admin_id = $1,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = $2
-    `, [admin.id, paymentId]);
+    `, [adminActorId, paymentId]);
 
     // Step 2: Identify the actual user who submitted that payment
     const targetUserId = payment.user_id;
@@ -656,7 +714,7 @@ const handleRejectPayment = async (req: Request, res: Response): Promise<void> =
           suspended_by_admin_id = $2,
           updated_at = CURRENT_TIMESTAMP
         WHERE id = $3
-      `, [`Fraud / Scam payment submission (Payment #${paymentId})`, admin.id, targetUserId]);
+      `, [`Fraud / Scam payment submission (Payment #${paymentId})`, adminActorId, targetUserId]);
     }
 
     // Step 4: Store internal audit record
@@ -668,11 +726,11 @@ const handleRejectPayment = async (req: Request, res: Response): Promise<void> =
       utrNumber: payment.utr_number,
       amount: payment.amount,
       rejectionReason: 'Fraud / Scam',
-      adminId: admin.id,
+      adminId: adminActorId,
       adminEmail: admin.email,
       timestamp: new Date().toISOString(),
       suspensionAction: 'account_suspended',
-      notes: `User account suspended and payment #${paymentId} marked as Fraud / Scam by admin ${admin.email || admin.id}`
+      notes: `User account suspended and payment #${paymentId} marked as Fraud / Scam by admin ${admin.email || adminActorId}`
     };
 
     // Store in audit_logs
@@ -682,7 +740,7 @@ const handleRejectPayment = async (req: Request, res: Response): Promise<void> =
         VALUES ($1, $2, $3, $4, $5, $6, $7)
       `, [
         'admin',
-        admin.id,
+        adminActorId,
         'fraud_payment_rejection_and_suspension',
         'user',
         String(targetUserId),
@@ -702,7 +760,7 @@ const handleRejectPayment = async (req: Request, res: Response): Promise<void> =
         targetUserId,
         paymentId,
         'Fraud / Scam',
-        admin.id,
+        adminActorId,
         admin.email || null,
         'account_suspended',
         JSON.stringify(auditDetails)
@@ -743,8 +801,20 @@ walletRouter.post(['/admin/adjust', '/adjust'], requireAdminAuth, walletSensitiv
   const cleanUserId = parseInt(String(userId), 10);
   const cleanAmount = parseFloat(String(amount));
 
-  if (isNaN(cleanUserId) || isNaN(cleanAmount) || cleanAmount === 0) {
+  if (isNaN(cleanUserId) || !Number.isFinite(cleanAmount) || cleanAmount === 0) {
     res.status(400).json({ success: false, error: 'Invalid adjustment amount.' });
+    return;
+  }
+
+  const health = getFirestoreHealth();
+  if (health.status === 'degraded') {
+    const isQuota = (health as any).reason === 'quota_exceeded';
+    res.status(503).json({
+      success: false,
+      error: isQuota
+        ? 'Firestore daily free-tier quota exceeded. Quota resets automatically at midnight Pacific Time.'
+        : 'Wallet adjustment is temporarily paused for database maintenance. Please try again shortly.'
+    });
     return;
   }
 
@@ -767,6 +837,11 @@ walletRouter.post(['/admin/adjust', '/adjust'], requireAdminAuth, walletSensitiv
 
     const user = userRes.rows[0];
     const balanceBefore = parseFloat(user.wallet_balance);
+    if (!Number.isFinite(balanceBefore)) {
+      await client.query('ROLLBACK');
+      res.status(422).json({ success: false, error: 'Corrupted user wallet balance detected. Please repair user balance before adjusting.' });
+      return;
+    }
     const balanceAfter = parseFloat((balanceBefore + cleanAmount).toFixed(4));
 
     if (balanceAfter < 0) {
@@ -775,35 +850,59 @@ walletRouter.post(['/admin/adjust', '/adjust'], requireAdminAuth, walletSensitiv
       return;
     }
 
-    await client.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balanceAfter, cleanUserId]);
+    const adminActorId = Number.isFinite(Number(admin?.id)) ? Number(admin.id) : null;
+    const updRes = await client.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balanceAfter, cleanUserId]);
+    if (!updRes.rowCount || updRes.rowCount !== 1) {
+      throw new Error('Failed to update user wallet balance');
+    }
 
-    await client.query(`
-      INSERT INTO wallet_transactions (
-        user_id, type, amount, balance_before, balance_after, currency,
-        reference_type, reference_id, description, admin_id
-      )
-      VALUES ($1, 'ADMIN_ADJUSTMENT', $2, $3, $4, 'INR', 'manual_adjustment', $5, $6, $7)
-    `, [
-      cleanUserId,
-      cleanAmount,
-      balanceBefore,
-      balanceAfter,
-      `admin_${admin.id}`,
-      `Admin adjustment: ${reason}`,
-      admin.id
-    ]);
+    try {
+      const txRes = await client.query(`
+        INSERT INTO wallet_transactions (
+          user_id, type, amount, balance_before, balance_after, currency,
+          reference_type, reference_id, description, admin_id
+        )
+        VALUES ($1, 'ADMIN_ADJUSTMENT', $2, $3, $4, 'INR', 'manual_adjustment', $5, $6, $7)
+      `, [
+        cleanUserId,
+        cleanAmount,
+        balanceBefore,
+        balanceAfter,
+        `admin_${adminActorId ?? 'sys'}`,
+        `Admin adjustment: ${reason}`,
+        adminActorId
+      ]);
+      if (!txRes.rowCount || txRes.rowCount !== 1) {
+        throw new Error('Failed to insert wallet adjustment ledger entry');
+      }
+    } catch (innerErr: any) {
+      const innerMsg = String(innerErr?.message || innerErr || '');
+      if (!innerMsg.includes('RESOURCE_EXHAUSTED') && !innerMsg.includes('Quota')) {
+        await client.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balanceBefore, cleanUserId]).catch(() => {});
+      }
+      throw innerErr;
+    }
 
     await client.query('COMMIT');
 
     res.json({
       success: true,
       message: `Wallet for ${user.username} adjusted by ₹${cleanAmount > 0 ? '+' : ''}${cleanAmount.toFixed(2)}. New balance: ₹${balanceAfter.toFixed(2)}`,
+      userId: cleanUserId,
       newBalance: balanceAfter
     });
   } catch (err: any) {
-    await client.query('ROLLBACK');
-    console.error('[ADMIN WALLET ADJUST ERROR]:', err);
-    res.status(500).json({ success: false, error: 'Failed to adjust wallet' });
+    await client.query('ROLLBACK').catch(() => {});
+    const errMsg = String(err?.message || err || '');
+    console.error('[ADMIN WALLET ADJUST ERROR]:', errMsg);
+    if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('Quota')) {
+      res.status(503).json({
+        success: false,
+        error: 'Firestore daily free-tier quota exceeded. Quota resets automatically at midnight Pacific Time.'
+      });
+      return;
+    }
+    res.status(500).json({ success: false, error: 'Failed to adjust wallet: ' + errMsg });
   } finally {
     client.release();
   }
@@ -818,8 +917,17 @@ walletRouter.post(['/quick-topup', '/admin/quick-topup'], requireAdminAuth, wall
   const { amount = 500, note = 'Admin instant top-up' } = req.body;
 
   const cleanAmount = parseFloat(String(amount));
-  if (isNaN(cleanAmount) || cleanAmount <= 0) {
+  if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
     res.status(400).json({ success: false, error: 'Please enter a valid positive amount.' });
+    return;
+  }
+
+  const health = getFirestoreHealth();
+  if (health.status === 'degraded') {
+    res.status(503).json({
+      success: false,
+      error: 'Wallet top-up is temporarily paused for database maintenance. Please try again shortly.'
+    });
     return;
   }
 
@@ -833,46 +941,81 @@ walletRouter.post(['/quick-topup', '/admin/quick-topup'], requireAdminAuth, wall
   try {
     await client.query('BEGIN');
 
-    const userRes = await client.query('SELECT id, username, wallet_balance FROM users WHERE id = $1 FOR UPDATE', [admin.id]);
-    if (userRes.rowCount === 0) {
+    let userRes = admin.email
+      ? await client.query('SELECT id, username, wallet_balance FROM users WHERE LOWER(email) = LOWER($1) FOR UPDATE', [admin.email])
+      : { rowCount: 0, rows: [] as any[] };
+    if (!userRes.rowCount || userRes.rowCount === 0) {
+      userRes = await client.query('SELECT id, username, wallet_balance FROM users WHERE id = $1 FOR UPDATE', [admin.id]);
+    }
+    if (!userRes.rowCount || userRes.rowCount === 0) {
       await client.query('ROLLBACK');
       res.status(404).json({ success: false, error: 'User record not found.' });
       return;
     }
 
     const user = userRes.rows[0];
-    const balanceBefore = parseFloat(user.wallet_balance || '0');
+    const targetUserId = user.id;
+    const balanceBefore = parseFloat(user.wallet_balance);
+    if (!Number.isFinite(balanceBefore)) {
+      await client.query('ROLLBACK');
+      res.status(422).json({ success: false, error: 'Corrupted user wallet balance detected. Top-up aborted for safety.' });
+      return;
+    }
     const balanceAfter = parseFloat((balanceBefore + cleanAmount).toFixed(4));
+    const adminActorId = Number.isFinite(Number(admin?.id)) ? Number(admin.id) : null;
 
-    await client.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balanceAfter, admin.id]);
+    const updRes = await client.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balanceAfter, targetUserId]);
+    if (!updRes.rowCount || updRes.rowCount !== 1) {
+      throw new Error('Failed to update wallet balance');
+    }
 
-    await client.query(`
-      INSERT INTO wallet_transactions (
-        user_id, type, amount, balance_before, balance_after, currency,
-        reference_type, reference_id, description, admin_id
-      )
-      VALUES ($1, 'ADMIN_ADJUSTMENT', $2, $3, $4, 'INR', 'manual_adjustment', $5, $6, $7)
-    `, [
-      admin.id,
-      cleanAmount,
-      balanceBefore,
-      balanceAfter,
-      `admin_${admin.id}`,
-      `Quick Top-Up: ${note}`,
-      admin.id
-    ]);
+    try {
+      const txRes = await client.query(`
+        INSERT INTO wallet_transactions (
+          user_id, type, amount, balance_before, balance_after, currency,
+          reference_type, reference_id, description, admin_id
+        )
+        VALUES ($1, 'ADMIN_ADJUSTMENT', $2, $3, $4, 'INR', 'manual_adjustment', $5, $6, $7)
+      `, [
+        targetUserId,
+        cleanAmount,
+        balanceBefore,
+        balanceAfter,
+        `admin_${adminActorId ?? 'sys'}`,
+        `Quick Top-Up: ${note}`,
+        adminActorId
+      ]);
+      if (!txRes.rowCount || txRes.rowCount !== 1) {
+        throw new Error('Failed to record quick top-up transaction');
+      }
+    } catch (innerErr: any) {
+      const innerMsg = String(innerErr?.message || innerErr || '');
+      if (!innerMsg.includes('RESOURCE_EXHAUSTED') && !innerMsg.includes('Quota')) {
+        await client.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balanceBefore, targetUserId]).catch(() => {});
+      }
+      throw innerErr;
+    }
 
     await client.query('COMMIT');
 
     res.json({
       success: true,
       message: `₹${cleanAmount.toFixed(2)} added directly to your wallet! New balance: ₹${balanceAfter.toFixed(2)}`,
+      userId: targetUserId,
       newBalance: balanceAfter
     });
   } catch (err: any) {
-    await client.query('ROLLBACK');
-    console.error('[ADMIN QUICK TOPUP ERROR]:', err);
-    res.status(500).json({ success: false, error: 'Failed to add funds: ' + err.message });
+    await client.query('ROLLBACK').catch(() => {});
+    const errMsg = String(err?.message || err || '');
+    console.error('[ADMIN QUICK TOPUP ERROR]:', errMsg);
+    if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('Quota')) {
+      res.status(503).json({
+        success: false,
+        error: 'Firestore daily free-tier quota exceeded. Quota resets automatically at midnight Pacific Time.'
+      });
+      return;
+    }
+    res.status(500).json({ success: false, error: 'Failed to add funds: ' + errMsg });
   } finally {
     client.release();
   }

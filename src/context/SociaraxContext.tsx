@@ -132,7 +132,7 @@ interface SociaraxContextType {
 const SociaraxContext = createContext<SociaraxContextType | undefined>(undefined);
 
 export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { userToken, adminToken, user, admin, updateLocalWalletBalance } = useAuth();
+  const { userToken, adminToken, user, admin, refreshUser, updateLocalWalletBalance } = useAuth();
   const userRole = user?.role;
   const userId = user?.id;
 
@@ -228,6 +228,9 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { success: false, error: `Server returned HTTP ${res.status}` };
       }
       const data = await res.json();
+      if (!res.ok && data && data.success === undefined) {
+        return { ...data, success: false, error: data.error || `Request failed (HTTP ${res.status})` };
+      }
       return data;
     } catch (err: any) {
       console.warn(`[API FETCH NETWORK WARNING] URL: ${url}:`, err?.message || err);
@@ -630,10 +633,10 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         body: JSON.stringify({ amount, note: note || 'Owner Instant Top-Up' })
       });
       if (data && data.success) {
-        if (data.newBalance !== undefined) {
+        if (data.newBalance !== undefined && user && (data.userId === undefined || Number(data.userId) === Number(user.id))) {
           updateLocalWalletBalance(data.newBalance);
         }
-        await Promise.all([loadUserTransactions(), loadAdminUsers()]);
+        await Promise.all([loadUserTransactions(), loadAdminUsers(), refreshUser()]);
         return { success: true, message: data.message, newBalance: data.newBalance };
       }
       return { success: false, error: data?.error || 'Quick top-up failed' };
@@ -686,14 +689,15 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         headers: { 'Authorization': `Bearer ${token}` }
       });
       if (data && data.success) {
-        if (data.newBalance !== undefined && user) {
+        if (data.newBalance !== undefined && user && (data.userId === undefined ? false : Number(data.userId) === Number(user.id))) {
           updateLocalWalletBalance(data.newBalance);
         }
         await Promise.all([
           loadAdminPendingPayments(), 
           loadAdminPaymentHistory(), 
           loadAdminUsers(), 
-          loadUserTransactions()
+          loadUserTransactions(),
+          refreshUser()
         ]);
         return { success: true, message: data.message, newBalance: data.newBalance };
       }
@@ -737,10 +741,10 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         body: JSON.stringify({ userId, amount, reason })
       });
       if (data && data.success) {
-        if (data.newBalance !== undefined && user && user.id === userId) {
+        if (data.newBalance !== undefined && user && Number(user.id) === Number(userId)) {
           updateLocalWalletBalance(data.newBalance);
         }
-        await Promise.all([loadAdminUsers(), loadUserTransactions()]);
+        await Promise.all([loadAdminUsers(), loadUserTransactions(), refreshUser()]);
         return { success: true, message: data.message, newBalance: data.newBalance };
       }
       return { success: false, error: data?.error || 'Adjustment failed' };
@@ -1098,14 +1102,31 @@ export const SociaraxProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       loadUserOrders();
       loadUserTransactions();
 
-      const pollTimer = setInterval(() => {
+      const refreshOnForeground = () => {
         if (typeof document === 'undefined' || document.visibilityState === 'visible') {
           loadUserOrders();
           loadUserTransactions();
+          refreshUser();
         }
-      }, 15000);
+      };
 
-      return () => clearInterval(pollTimer);
+      const pollTimer = setInterval(refreshOnForeground, 15000);
+      if (typeof window !== 'undefined') {
+        window.addEventListener('focus', refreshOnForeground);
+      }
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', refreshOnForeground);
+      }
+
+      return () => {
+        clearInterval(pollTimer);
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('focus', refreshOnForeground);
+        }
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', refreshOnForeground);
+        }
+      };
     }
   }, [userToken, user?.id]);
 

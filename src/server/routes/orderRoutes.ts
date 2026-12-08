@@ -230,6 +230,11 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
     }
 
     const currentBalance = parseFloat(userRes.rows[0].wallet_balance);
+    if (!Number.isFinite(currentBalance)) {
+      await client.query('ROLLBACK');
+      res.status(500).json({ success: false, error: 'Wallet balance integrity check failed. Please contact support.' });
+      return;
+    }
     if (currentBalance < charge) {
       await client.query('ROLLBACK');
       res.status(400).json({ 
@@ -243,53 +248,76 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
 
     // 5. Deduct wallet balance
     const newBalance = parseFloat((currentBalance - charge).toFixed(4));
-    await client.query(
-      'UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-      [newBalance, user.id]
-    );
+    let walletDeducted = false;
+    let createdOrder: any = null;
 
-    // 6. Insert Order in SociaraX with exact USD cost and exchange rate
-    const orderRes = await client.query(`
-      INSERT INTO orders (
-        user_id, service_id, service_name, platform, link, quantity,
-        charge, provider_cost, provider_cost_usd, exchange_rate_used, profit, currency,
-        provider_id, provider_status, status, idempotency_key
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'INR', $12, 'pending', 'pending', $13)
-      RETURNING id, service_name, link, quantity, charge, status, created_at
-    `, [
-      user.id,
-      service.id,
-      service.name,
-      service.platform,
-      cleanLink,
-      cleanQty,
-      charge,
-      providerCost,
-      providerCostUsd,
-      usdRate,
-      profit,
-      service.provider_id,
-      idempotencyKey || null
-    ]);
+    try {
+      const deductRes = await client.query(
+        'UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+        [newBalance, user.id]
+      );
+      if (!deductRes.rowCount || deductRes.rowCount !== 1) {
+        throw new Error('Failed to deduct wallet balance');
+      }
+      walletDeducted = true;
 
-    const createdOrder = orderRes.rows[0];
+      // 6. Insert Order in SociaraX with exact USD cost and exchange rate
+      const orderRes = await client.query(`
+        INSERT INTO orders (
+          user_id, service_id, service_name, platform, link, quantity,
+          charge, provider_cost, provider_cost_usd, exchange_rate_used, profit, currency,
+          provider_id, provider_status, status, idempotency_key
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'INR', $12, 'pending', 'pending', $13)
+        RETURNING id, service_name, link, quantity, charge, status, created_at
+      `, [
+        user.id,
+        service.id,
+        service.name,
+        service.platform,
+        cleanLink,
+        cleanQty,
+        charge,
+        providerCost,
+        providerCostUsd,
+        usdRate,
+        profit,
+        service.provider_id,
+        idempotencyKey || null
+      ]);
 
-    // 7. Record Wallet Transaction Ledger
-    await client.query(`
-      INSERT INTO wallet_transactions (
-        user_id, type, amount, balance_before, balance_after, currency,
-        reference_type, reference_id, description
-      )
-      VALUES ($1, 'ORDER_PAYMENT', $2, $3, $4, 'INR', 'order', $5, $6)
-    `, [
-      user.id,
-      -charge,
-      currentBalance,
-      newBalance,
-      String(createdOrder.id),
-      `Order #${createdOrder.id} - ${service.name} (${cleanQty} qty)`
-    ]);
+      createdOrder = orderRes.rows[0];
+      if (!createdOrder || !createdOrder.id) {
+        throw new Error('Failed to insert order record');
+      }
+
+      // 7. Record Wallet Transaction Ledger
+      const txRes = await client.query(`
+        INSERT INTO wallet_transactions (
+          user_id, type, amount, balance_before, balance_after, currency,
+          reference_type, reference_id, description
+        )
+        VALUES ($1, 'ORDER_PAYMENT', $2, $3, $4, 'INR', 'order', $5, $6)
+      `, [
+        user.id,
+        -charge,
+        currentBalance,
+        newBalance,
+        String(createdOrder.id),
+        `Order #${createdOrder.id} - ${service.name} (${cleanQty} qty)`
+      ]);
+      if (!txRes.rowCount || txRes.rowCount !== 1) {
+        throw new Error('Failed to insert order wallet transaction ledger');
+      }
+    } catch (innerErr) {
+      if (createdOrder?.id) {
+        await client.query("UPDATE orders SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = $1", [createdOrder.id]).catch(() => {});
+      }
+      if (walletDeducted) {
+        await client.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [currentBalance, user.id]).catch(() => {});
+      }
+      throw innerErr;
+    }
 
     await client.query('COMMIT');
 
@@ -364,37 +392,57 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
             providerError = providerResult.error || 'Provider rejected order';
             console.error(`[PROVIDER REJECTION on Order #${createdOrder.id}]:`, providerError);
 
-            // Execute safe refund transaction
+            // Execute safe idempotent refund transaction
             const refundClient = await db.connect();
             try {
               await refundClient.query('BEGIN');
-              
-              const userRefRes = await refundClient.query('SELECT wallet_balance FROM users WHERE id = $1 FOR UPDATE', [user.id]);
-              const balBeforeRefund = parseFloat(userRefRes.rows[0].wallet_balance);
-              const balAfterRefund = parseFloat((balBeforeRefund + charge).toFixed(4));
 
-              await refundClient.query('UPDATE users SET wallet_balance = $1 WHERE id = $2', [balAfterRefund, user.id]);
-              
-              await refundClient.query(`
-                UPDATE orders 
-                SET status = 'failed', provider_error = $1, updated_at = CURRENT_TIMESTAMP
-                WHERE id = $2
-              `, [providerError, createdOrder.id]);
+              const existingRef = await refundClient.query(
+                "SELECT id FROM wallet_transactions WHERE reference_type = 'order' AND reference_id = $1 AND type = 'REFUND'",
+                [String(createdOrder.id)]
+              );
+              if (!existingRef.rowCount || existingRef.rowCount === 0) {
+                const userRefRes = await refundClient.query('SELECT wallet_balance FROM users WHERE id = $1 FOR UPDATE', [user.id]);
+                const balBeforeRefund = parseFloat(userRefRes.rows[0]?.wallet_balance);
+                if (!Number.isFinite(balBeforeRefund)) {
+                  throw new Error('Invalid wallet balance during auto-refund');
+                }
+                const balAfterRefund = parseFloat((balBeforeRefund + charge).toFixed(4));
 
-              await refundClient.query(`
-                INSERT INTO wallet_transactions (
-                  user_id, type, amount, balance_before, balance_after, currency,
-                  reference_type, reference_id, description
-                )
-                VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
-              `, [
-                user.id,
-                charge,
-                balBeforeRefund,
-                balAfterRefund,
-                String(createdOrder.id),
-                `Auto-refund for Order #${createdOrder.id} (Order unfulfilled - balance refunded)`
-              ]);
+                const refUpd = await refundClient.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balAfterRefund, user.id]);
+                if (!refUpd.rowCount || refUpd.rowCount !== 1) {
+                  throw new Error('Failed to credit refund to wallet');
+                }
+
+                try {
+                  await refundClient.query(`
+                    UPDATE orders 
+                    SET status = 'failed', provider_error = $1, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = $2
+                  `, [providerError, createdOrder.id]);
+
+                  const refTx = await refundClient.query(`
+                    INSERT INTO wallet_transactions (
+                      user_id, type, amount, balance_before, balance_after, currency,
+                      reference_type, reference_id, description
+                    )
+                    VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
+                  `, [
+                    user.id,
+                    charge,
+                    balBeforeRefund,
+                    balAfterRefund,
+                    String(createdOrder.id),
+                    `Auto-refund for Order #${createdOrder.id} (Order unfulfilled - balance refunded)`
+                  ]);
+                  if (!refTx.rowCount || refTx.rowCount !== 1) {
+                    throw new Error('Failed to record refund ledger entry');
+                  }
+                } catch (refInnerErr) {
+                  await refundClient.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balBeforeRefund, user.id]).catch(() => {});
+                  throw refInnerErr;
+                }
+              }
 
               await refundClient.query('COMMIT');
             } catch (refErr) {
@@ -419,32 +467,52 @@ orderRouter.post('/', requireUserAuth, orderSubmissionLimiter, orderConcurrencyL
         const refundClient = await db.connect();
         try {
           await refundClient.query('BEGIN');
-          const userRefRes = await refundClient.query('SELECT wallet_balance FROM users WHERE id = $1 FOR UPDATE', [user.id]);
-          const balBeforeRefund = parseFloat(userRefRes.rows[0]?.wallet_balance || '0');
-          const balAfterRefund = parseFloat((balBeforeRefund + charge).toFixed(4));
+          const existingRef = await refundClient.query(
+            "SELECT id FROM wallet_transactions WHERE reference_type = 'order' AND reference_id = $1 AND type = 'REFUND'",
+            [String(createdOrder.id)]
+          );
+          if (!existingRef.rowCount || existingRef.rowCount === 0) {
+            const userRefRes = await refundClient.query('SELECT wallet_balance FROM users WHERE id = $1 FOR UPDATE', [user.id]);
+            const balBeforeRefund = parseFloat(userRefRes.rows[0]?.wallet_balance);
+            if (!Number.isFinite(balBeforeRefund)) {
+              throw new Error('Invalid wallet balance during comm-error refund');
+            }
+            const balAfterRefund = parseFloat((balBeforeRefund + charge).toFixed(4));
 
-          await refundClient.query('UPDATE users SET wallet_balance = $1 WHERE id = $2', [balAfterRefund, user.id]);
+            const refUpd = await refundClient.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balAfterRefund, user.id]);
+            if (!refUpd.rowCount || refUpd.rowCount !== 1) {
+              throw new Error('Failed to credit refund on comm error');
+            }
 
-          await refundClient.query(`
-            UPDATE orders 
-            SET status = 'failed', provider_error = $1, updated_at = CURRENT_TIMESTAMP
-            WHERE id = $2
-          `, [provErr.message || 'Provider connection error', createdOrder.id]);
+            try {
+              await refundClient.query(`
+                UPDATE orders 
+                SET status = 'failed', provider_error = $1, updated_at = CURRENT_TIMESTAMP
+                WHERE id = $2
+              `, [provErr.message || 'Provider connection error', createdOrder.id]);
 
-          await refundClient.query(`
-            INSERT INTO wallet_transactions (
-              user_id, type, amount, balance_before, balance_after, currency,
-              reference_type, reference_id, description
-            )
-            VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
-          `, [
-            user.id,
-            charge,
-            balBeforeRefund,
-            balAfterRefund,
-            String(createdOrder.id),
-            `Auto-refund for Order #${createdOrder.id} (Order unfulfilled - balance refunded)`
-          ]);
+              const refTx = await refundClient.query(`
+                INSERT INTO wallet_transactions (
+                  user_id, type, amount, balance_before, balance_after, currency,
+                  reference_type, reference_id, description
+                )
+                VALUES ($1, 'REFUND', $2, $3, $4, 'INR', 'order', $5, $6)
+              `, [
+                user.id,
+                charge,
+                balBeforeRefund,
+                balAfterRefund,
+                String(createdOrder.id),
+                `Auto-refund for Order #${createdOrder.id} (Order unfulfilled - balance refunded)`
+              ]);
+              if (!refTx.rowCount || refTx.rowCount !== 1) {
+                throw new Error('Failed to record comm-error refund ledger entry');
+              }
+            } catch (refInnerErr) {
+              await refundClient.query('UPDATE users SET wallet_balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [balBeforeRefund, user.id]).catch(() => {});
+              throw refInnerErr;
+            }
+          }
 
           await refundClient.query('COMMIT');
         } catch (refErr) {

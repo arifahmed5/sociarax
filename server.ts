@@ -134,8 +134,16 @@ async function startServer() {
     res.on('finish', () => {
       const duration = Date.now() - start;
       metricsTracker.recordRequest(res.statusCode, duration);
-      if (res.statusCode >= 500) {
+      if (res.statusCode >= 500 && res.statusCode !== 503) {
         logEvent('ERROR', 'HTTP_SERVER', `Internal error on ${req.method} ${req.path}`, {
+          requestId,
+          path: req.path,
+          method: req.method,
+          statusCode: res.statusCode,
+          durationMs: duration
+        });
+      } else if (res.statusCode === 503) {
+        logEvent('WARNING', 'HTTP_SERVER', `Service unavailable on ${req.method} ${req.path}`, {
           requestId,
           path: req.path,
           method: req.method,

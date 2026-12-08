@@ -2382,8 +2382,8 @@ setFirestoreFallbackHandler(async (text: string, params: any[], err: Error) => {
     tripFirestoreCircuitBreaker(err?.message || 'Firestore query failure');
     return await getPostgresPool().query(text, params);
   }
-  console.warn('[FIRESTORE AUTHORITY NOTICE] Query error in Firestore bridge:', err.message);
-  return { rows: [], rowCount: 0 };
+  console.error('[FIRESTORE AUTHORITY ERROR] Critical persistence/query error (no Postgres fallback):', err.message);
+  throw err;
 });
 
 export function getDbPool(): pg.Pool | any {

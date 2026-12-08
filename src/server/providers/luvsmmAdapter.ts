@@ -49,8 +49,15 @@ export class LuvsmmAdapter implements ProviderAdapter {
       try {
         data = JSON.parse(responseText);
       } catch (parseErr) {
-        console.error('[LUVSMM ADAPTER] Non-JSON response received from', cleanUrl, ':', responseText.slice(0, 300));
+        console.error('[LUVSMM ADAPTER] Non-JSON response received from', cleanUrl, `(HTTP ${response.status}):`, responseText.slice(0, 300));
+        if (!response.ok) {
+          throw new Error(`Provider API returned HTTP ${response.status} from ${cleanUrl}.`);
+        }
         throw new Error(`Provider returned non-JSON response from ${cleanUrl}. Please verify endpoint URL.`);
+      }
+
+      if (!response.ok && data && !data.error) {
+        throw new Error(`Provider API error (HTTP ${response.status}) from ${cleanUrl}`);
       }
 
       return data;

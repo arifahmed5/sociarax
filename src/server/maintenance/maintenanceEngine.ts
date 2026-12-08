@@ -734,7 +734,7 @@ Sabhi platform filters and categories perfectly synchronized hain!`,
       try {
         const dRes = await db.query(`
           SELECT status, COUNT(*) as count, COALESCE(SUM(amount), 0) as total 
-          FROM deposit_requests GROUP BY status
+          FROM payment_requests GROUP BY status
         `);
         dRes.rows.forEach(r => {
           const count = parseInt(r.count, 10);

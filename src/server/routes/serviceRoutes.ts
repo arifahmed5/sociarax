@@ -602,7 +602,7 @@ serviceRouter.post(['/admin/sync', '/sync'], requireAdminAuth, async (req: Reque
     const markupPct = Math.max(0, parseFloat(defaultMarkupPct) || 35);
 
     const ingestResult = await ingestProviderServicesToDatabase(providerInfo, fetchedServices, markupPct, usdRate);
-    res.json(ingestResult);
+    res.status(ingestResult.success ? 200 : 500).json(ingestResult);
   } catch (err: any) {
     console.error('[SERVICE SYNC ERROR]:', err);
     res.status(500).json({ success: false, error: `Sync failed: ${err.message}` });
@@ -651,18 +651,21 @@ export async function ingestProviderServicesToDatabase(
 
   if (isFirestorePrimary) {
     const store = getDataStore();
+    const targetProvId = Number(providerInfo.id) || 1;
     let addedCount = 0;
     let updatedCount = 0;
     let reactivatedCount = 0;
     let deactivatedCount = 0;
     let unchangedCount = 0;
+    const dirtyServiceDocs: any[] = [];
+    const dirtyCategoryDocs: any[] = [];
 
     // Pre-clean historical duplicates in store.services to guarantee 1:1 catalog mapping
     const seenServiceKeys = new Set<string>();
     const uniqueServices: any[] = [];
     for (const s of store.services) {
       if (s.provider_service_id) {
-        const key = `${s.provider_id || providerInfo.id}_${String(s.provider_service_id).trim()}`;
+        const key = `${Number(s.provider_id) || targetProvId}_${String(s.provider_service_id).trim()}`;
         if (!seenServiceKeys.has(key)) {
           seenServiceKeys.add(key);
           uniqueServices.push(s);
@@ -674,10 +677,10 @@ export async function ingestProviderServicesToDatabase(
     store.services = uniqueServices;
     seenServiceKeys.clear();
 
-    // Pre-index existing services and categories in O(N) once to achieve O(1) constant time lookups
+    // Pre-index existing services for this provider in O(N) once for O(1) constant time lookups
     const existingServiceMap = new Map<string, any>();
     for (const s of store.services) {
-      if (s.provider_service_id) {
+      if (s.provider_service_id && (!s.provider_id || Number(s.provider_id) === targetProvId)) {
         existingServiceMap.set(String(s.provider_service_id).trim(), s);
       }
     }
@@ -732,39 +735,44 @@ export async function ingestProviderServicesToDatabase(
           reactivatedCount++;
         }
 
-        const existingMarkup = parseFloat(existing.markup_percentage) || markupPct;
+        const existingMarkup = Number.isFinite(parseFloat(existing.markup_percentage)) ? parseFloat(existing.markup_percentage) : markupPct;
         const sellingPrice = provRateInr > 0 ? Number((provRateInr * (1 + existingMarkup / 100)).toFixed(4)) : (parseFloat(existing.rate_per_1000) || 10);
+        const nextName = item.name || existing.name;
 
         const hasChanged = 
-          existing.name !== (item.name || existing.name) ||
+          Number(existing.provider_id || 0) !== targetProvId ||
+          existing.name !== nextName ||
           existing.category_name !== categoryName ||
           existing.platform !== platform ||
-          existing.provider_rate !== provRateInr ||
-          existing.provider_rate_usd !== provRateUsd ||
-          existing.min_quantity !== minQty ||
-          existing.max_quantity !== maxQty ||
+          Number(existing.provider_rate) !== provRateInr ||
+          Number(existing.provider_rate_usd) !== provRateUsd ||
+          Number(existing.rate_per_1000) !== sellingPrice ||
+          Number(existing.markup_percentage) !== existingMarkup ||
+          Number(existing.min_quantity) !== minQty ||
+          Number(existing.max_quantity) !== maxQty ||
           existing.status !== targetStatus ||
-          existing.refill_available !== refill ||
-          existing.cancel_available !== cancel;
-
-        existing.provider_id = providerInfo.id;
-        existing.name = item.name || existing.name;
-        existing.category_name = categoryName;
-        existing.platform = platform;
-        existing.description = item.description || (item as any).desc || existing.description;
-        existing.type = item.type || existing.type || 'Default';
-        existing.min_quantity = minQty;
-        existing.max_quantity = maxQty;
-        existing.provider_rate = provRateInr;
-        existing.provider_rate_usd = provRateUsd;
-        existing.rate_per_1000 = sellingPrice;
-        existing.markup_percentage = existingMarkup;
-        existing.refill_available = refill;
-        existing.cancel_available = cancel;
-        existing.status = targetStatus;
-        existing.updated_at = new Date().toISOString();
+          Boolean(existing.refill_available) !== refill ||
+          Boolean(existing.cancel_available) !== cancel;
 
         if (hasChanged) {
+          existing.provider_id = targetProvId;
+          existing.name = nextName;
+          existing.category_name = categoryName;
+          existing.platform = platform;
+          existing.description = item.description || (item as any).desc || existing.description;
+          existing.type = item.type || existing.type || 'Default';
+          existing.min_quantity = minQty;
+          existing.max_quantity = maxQty;
+          existing.provider_rate = provRateInr;
+          existing.provider_rate_usd = provRateUsd;
+          existing.rate_per_1000 = sellingPrice;
+          existing.markup_percentage = existingMarkup;
+          existing.refill_available = refill;
+          existing.cancel_available = cancel;
+          existing.status = targetStatus;
+          existing.updated_at = new Date().toISOString();
+
+          dirtyServiceDocs.push(existing);
           updatedCount++;
         } else {
           unchangedCount++;
@@ -790,13 +798,14 @@ export async function ingestProviderServicesToDatabase(
           cancel_available: cancel,
           average_time: 'Instant - 1 Hour',
           status: targetStatus,
-          provider_id: providerInfo.id,
+          provider_id: targetProvId,
           provider_service_id: provServiceId,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
         };
         store.services.push(newDoc);
         existingServiceMap.set(provServiceId, newDoc);
+        dirtyServiceDocs.push(newDoc);
         addedCount++;
       }
 
@@ -815,6 +824,7 @@ export async function ingestProviderServicesToDatabase(
         };
         store.service_categories.push(newCat);
         existingCategorySet.add(normCat);
+        dirtyCategoryDocs.push(newCat);
       }
     }
 
@@ -823,46 +833,65 @@ export async function ingestProviderServicesToDatabase(
 
     // 2. Mark discontinued services inactive (never delete so user order history is 100% preserved)
     for (const s of store.services) {
-      if ((s.provider_id == providerInfo.id || !s.provider_id) && s.provider_service_id) {
-        s.provider_id = providerInfo.id;
+      if ((Number(s.provider_id) === targetProvId || !s.provider_id) && s.provider_service_id) {
+        const wasMissingProvId = !s.provider_id;
+        s.provider_id = targetProvId;
         const sId = String(s.provider_service_id).trim();
         if (!providerIdSet.has(sId)) {
           if (s.status !== 'inactive') {
             s.status = 'inactive';
             s.updated_at = new Date().toISOString();
+            dirtyServiceDocs.push(s);
             deactivatedCount++;
+          } else if (wasMissingProvId) {
+            dirtyServiceDocs.push(s);
           }
         }
       }
     }
 
-    // Update provider last checked in store
-    const prov = store.api_providers.find(p => p.id === providerInfo.id);
+    // Commit ONLY dirty/changed docs to Cloud Firestore and await completion
+    let firestoreError: string | null = null;
+    if (dirtyCategoryDocs.length > 0) {
+      const catBatch = dirtyCategoryDocs.map(c => ({ id: String(c.id), data: c }));
+      const catRes = await syncBatchToFirestore('service_categories', catBatch);
+      if (!catRes.success) {
+        firestoreError = catRes.error || 'Failed to persist updated service categories to Cloud Firestore';
+      }
+    }
+
+    if (!firestoreError && dirtyServiceDocs.length > 0) {
+      const seenDirtyIds = new Set<string>();
+      const svcBatch: { id: string; data: any }[] = [];
+      for (const s of dirtyServiceDocs) {
+        const idKey = String(s.id);
+        if (!seenDirtyIds.has(idKey)) {
+          seenDirtyIds.add(idKey);
+          svcBatch.push({ id: idKey, data: s });
+        }
+      }
+      const svcRes = await syncBatchToFirestore('services', svcBatch);
+      if (!svcRes.success) {
+        firestoreError = svcRes.error || 'Failed to persist synced services to Cloud Firestore';
+      } else {
+        console.log(`[SERVICE SYNC DURABILITY] Committed ${svcRes.written} changed services to Cloud Firestore cleanly.`);
+      }
+    }
+
+    // Update provider metadata in store + Firestore
+    const prov = store.api_providers.find(p => Number(p.id) === targetProvId);
     if (prov) {
       prov.last_checked_at = new Date().toISOString();
-      prov.last_error = null;
+      prov.last_error = firestoreError;
+      await syncDocToFirestore('api_providers', String(prov.id), prov).catch(() => {});
     }
 
     // Atomic disk persistence and cache invalidation
     saveSnapshotToDiskImmediate();
     invalidatePublicServicesCache();
 
-    // Asynchronously commit synced services to Cloud Firestore in batches of 400 for permanent cloud persistence
-    if (isFirestorePrimary && (addedCount > 0 || updatedCount > 0 || reactivatedCount > 0 || deactivatedCount > 0)) {
-      const servicesToBatch = store.services
-        .filter(s => (s.provider_id == providerInfo.id || !s.provider_id) && s.provider_service_id)
-        .map(s => ({ id: String(s.id), data: s }));
-      syncBatchToFirestore('services', servicesToBatch).then(bRes => {
-        if (bRes.success) {
-          console.log(`[SERVICE SYNC DURABILITY] Committed ${bRes.written} services to Cloud Firestore in batches.`);
-        }
-      }).catch(bErr => {
-        console.warn('[SERVICE SYNC DURABILITY NOTICE]:', bErr?.message || bErr);
-      });
-    }
-
     // 3. Post-write INDEPENDENT READ-BACK VERIFICATION
-    const localProviderServices = store.services.filter(s => (s.provider_id == providerInfo.id || !s.provider_id) && s.provider_service_id);
+    const localProviderServices = store.services.filter(s => (Number(s.provider_id) === targetProvId || !s.provider_id) && s.provider_service_id);
     const finalLocalCount = localProviderServices.length;
     const finalActiveCount = localProviderServices.filter(s => s.status === 'active').length;
     const finalInactiveCount = localProviderServices.filter(s => s.status === 'inactive').length;
@@ -886,15 +915,19 @@ export async function ingestProviderServicesToDatabase(
     localIdSet.clear();
 
     const parityAchieved = missingProviderIds.length === 0;
-    const responseMessage = parityAchieved
-      ? `Sync successful: 100% provider catalog parity achieved. All ${totalValidProviderCount} provider services verified in database.`
-      : `Sync incomplete: Missing ${missingProviderIds.length} provider IDs in database.`;
+    const overallSuccess = parityAchieved && !firestoreError;
+    const responseMessage = firestoreError
+      ? `Sync fetched ${totalValidProviderCount} services, but Cloud Firestore persistence failed: ${firestoreError}`
+      : parityAchieved
+        ? `Sync successful: 100% provider catalog parity achieved. All ${totalValidProviderCount} provider services verified in database.`
+        : `Sync incomplete: Missing ${missingProviderIds.length} provider IDs in database.`;
 
     const memAfter = logMemoryUsage(`SYNC_END_${providerInfo.name || 'PROVIDER'}`);
-    console.log(`[SERVICE SYNC VERIFICATION]: ${responseMessage} (HeapUsed: ${memBefore.heapUsedMb}MB -> ${memAfter.heapUsedMb}MB [Δ ${memAfter.heapUsedMb - memBefore.heapUsedMb}MB], RSS: ${memBefore.rssMb}MB -> ${memAfter.rssMb}MB)`);
+    console.log(`[SERVICE SYNC VERIFICATION]: ${responseMessage} (DirtyWritten: ${dirtyServiceDocs.length}, HeapUsed: ${memBefore.heapUsedMb}MB -> ${memAfter.heapUsedMb}MB [Δ ${memAfter.heapUsedMb - memBefore.heapUsedMb}MB], RSS: ${memBefore.rssMb}MB -> ${memAfter.rssMb}MB)`);
 
     return {
-      success: parityAchieved,
+      success: overallSuccess,
+      error: overallSuccess ? undefined : responseMessage,
       message: responseMessage,
       parityAchieved,
       stats: {
@@ -912,7 +945,7 @@ export async function ingestProviderServicesToDatabase(
         inactiveCount: finalInactiveCount,
         missingProviderIds,
         duplicateProviderIds,
-        allBatchesProcessed: true,
+        allBatchesProcessed: !firestoreError,
         parityAchieved,
         usdToInrRate: usdRate,
         markupPct,

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useSociarax } from '../../context/SociaraxContext';
 import { 
@@ -26,7 +26,7 @@ interface WalletViewProps {
 }
 
 export const WalletView: React.FC<WalletViewProps> = ({ onOpenAuthModal }) => {
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const { 
     userTransactions, 
     userDepositRequests, 
@@ -36,6 +36,13 @@ export const WalletView: React.FC<WalletViewProps> = ({ onOpenAuthModal }) => {
     isPaymentsLoading,
     settings 
   } = useSociarax();
+
+  useEffect(() => {
+    if (user?.id) {
+      refreshUser();
+      loadUserTransactions();
+    }
+  }, [user?.id, refreshUser, loadUserTransactions]);
 
   const [paymentMethod, setPaymentMethod] = useState<'upi' | 'bank' | 'crypto'>('upi');
   const [amount, setAmount] = useState<number | ''>('');
@@ -157,11 +164,14 @@ export const WalletView: React.FC<WalletViewProps> = ({ onOpenAuthModal }) => {
               </div>
             </div>
             <button
-              onClick={() => loadUserTransactions()}
+              onClick={() => {
+                refreshUser();
+                loadUserTransactions();
+              }}
               className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
               title="Refresh Balance"
             >
-              <RefreshCw className="w-4 h-4" />
+              <RefreshCw className={`w-4 h-4 ${isPaymentsLoading ? 'animate-spin' : ''}`} />
             </button>
           </div>
         )}
